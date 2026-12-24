@@ -1,0 +1,187 @@
+mod app;
+mod protocol;
+mod services;
+mod signal;
+mod source;
+mod ui;
+mod vendors;
+mod view;
+
+use clap::Parser;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use ratatui::DefaultTerminal;
+use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use app::{App, METERS_PER_FOOT};
+use view::SortKey;
+
+#[derive(Parser)]
+#[command(about, version)]
+struct Args {
+    #[arg(
+        long,
+        default_value = "/dev/ttyUSB0",
+        help = "Serial port of the ESP32"
+    )]
+    port: String,
+    #[arg(
+        long,
+        help = "2.4 GHz network to join for CSI; omit to listen passively"
+    )]
+    ssid: Option<String>,
+    #[arg(long, requires = "ssid", help = "Join a network that has no password")]
+    open: bool,
+    #[arg(
+        long,
+        default_value = "data",
+        help = "Folder for the saved calibration"
+    )]
+    data_dir: PathBuf,
+    #[arg(long, value_parser = feet, requires = "ssid", help = "Real distance to your router, such as 20 or 19ft8in")]
+    router_distance: Option<f32>,
+    #[arg(long, help = "Use simulated data instead of an ESP32")]
+    mock: bool,
+}
+
+fn feet(text: &str) -> Result<f32, String> {
+    let plain = text
+        .replace("ft", "'")
+        .replace("in", "")
+        .replace(['"', ' '], "");
+    let (feet, inches) = plain.split_once('\'').unwrap_or((&plain, ""));
+    let inches = if inches.is_empty() { "0" } else { inches };
+    match (feet.parse::<f32>(), inches.parse::<f32>()) {
+        (Ok(feet), Ok(inches))
+            if feet.is_finite()
+                && feet >= 0.0
+                && (0.0..12.0).contains(&inches)
+                && feet + inches > 0.0 =>
+        {
+            Ok(feet + inches / 12.0)
+        }
+        _ => Err("use feet, or feet and inches, such as 20 or 19ft8in".into()),
+    }
+}
+
+fn main() -> io::Result<()> {
+    let args = Args::parse();
+    let wifi = match args.ssid {
+        Some(ssid) if args.open => Some((ssid, String::new())),
+        Some(ssid) => {
+            let password = match std::env::var("WIFI_PASSWORD") {
+                Ok(password) => password,
+                Err(_) => rpassword::prompt_password(format!("Password for {ssid}: "))?,
+            };
+            Some((ssid, password))
+        }
+        None => None,
+    };
+    let source = if args.mock {
+        source::mock()
+    } else {
+        source::serial(&args.port)?
+    };
+    let router_distance = args.router_distance.map(|feet| feet * METERS_PER_FOOT);
+    let mut app = App::new(source, wifi, args.data_dir, router_distance);
+
+    let mut terminal = ratatui::init();
+    let result = run(&mut terminal, &mut app);
+    ratatui::restore();
+    result
+}
+
+fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+    loop {
+        app.update();
+        terminal.draw(|frame| ui::draw(frame, app))?;
+        if !event::poll(Duration::from_millis(80))? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(());
+        }
+        if app.password.is_some() || app.network_name.is_some() {
+            on_typing_key(app, key.code);
+        } else if app.inspection.is_some() {
+            on_inspection_key(app, key.code);
+        } else if key.code == KeyCode::Char('q') {
+            return Ok(());
+        } else {
+            on_key(app, key.code);
+        }
+    }
+}
+
+fn on_typing_key(app: &mut App, key: KeyCode) {
+    let is_name = app.network_name.is_some();
+    let Some(text) = app.network_name.as_mut().or(app.password.as_mut()) else {
+        return;
+    };
+    match key {
+        KeyCode::Enter if is_name => app.finish_network_name(),
+        KeyCode::Enter => app.finish_join(),
+        KeyCode::Esc => (app.network_name, app.password) = (None, None),
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        KeyCode::Char(character) => text.push(character),
+        _ => {}
+    }
+}
+
+fn on_inspection_key(app: &mut App, key: KeyCode) {
+    let Some(inspection) = &mut app.inspection else {
+        return;
+    };
+    match key {
+        KeyCode::Esc | KeyCode::Char('q') => app.inspection = None,
+        KeyCode::Enter if !inspection.is_running => app.inspect(),
+        KeyCode::Char('j') => app.start_join(),
+        KeyCode::Down => inspection
+            .scroll
+            .set(inspection.scroll.get().saturating_add(1)),
+        KeyCode::Up => inspection
+            .scroll
+            .set(inspection.scroll.get().saturating_sub(1)),
+        _ => {}
+    }
+}
+
+fn on_key(app: &mut App, key: KeyCode) {
+    match key {
+        KeyCode::Enter => app.inspect(),
+        KeyCode::Tab => app.switch_table(),
+        KeyCode::Char('1') => app.active_view().sort_by(SortKey::Name),
+        KeyCode::Char('2') => app.active_view().sort_by(SortKey::Type),
+        KeyCode::Char('3') => app.active_view().sort_by(SortKey::Distance),
+        KeyCode::Char('4') => app.active_view().sort_by(SortKey::Seen),
+        KeyCode::Char('f') => app.next_filter(),
+        KeyCode::Down => app.select(1),
+        KeyCode::Up => app.select(-1),
+        KeyCode::Char('s') => app.scan(),
+        KeyCode::Char('c') => app.calibrate_selected(),
+        KeyCode::Char('+' | '=') => app.change_rate(5),
+        KeyCode::Char('-') => app.change_rate(-5),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::feet;
+
+    #[test]
+    fn reads_feet_and_inches() {
+        for text in ["19.5", "19ft6in", "19'6\"", "19' 6"] {
+            assert_eq!(feet(text), Ok(19.5), "{text}");
+        }
+        for text in ["", "0", "-5", "5ft13in", "NaN", "6m"] {
+            assert!(feet(text).is_err(), "{text}");
+        }
+    }
+}
