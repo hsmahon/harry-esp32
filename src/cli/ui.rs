@@ -252,13 +252,17 @@ fn draw_banner(frame: &mut Frame, area: Rect, app: &App) {
         app.csi_per_second(),
         app.now
     );
-    let scale = format!(
-        "under {SMALL_THRESHOLD} = still · {SMALL_THRESHOLD}+ = small movement · {MOTION_THRESHOLD}+ = moving · not a % chance"
-    );
+    let scale = if presence.has_csi {
+        format!("under {SMALL_THRESHOLD} = still · {SMALL_THRESHOLD}+ = small movement · {MOTION_THRESHOLD}+ = moving · not a % chance")
+    } else {
+        format!(
+            "{MOTION_THRESHOLD}+ = moving · small movements need Wi-Fi readings · not a % chance"
+        )
+    };
     let lines = vec![
         Line::from(status),
         Line::from(meaning),
-        Line::from(threshold_gauge(presence.fused, 40)),
+        Line::from(threshold_gauge(presence.fused, presence.has_csi, 40)),
         Line::from(scale.dim()),
         Line::from(inputs),
         Line::from(telemetry.dim()),
@@ -271,20 +275,20 @@ fn draw_banner(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-fn threshold_gauge(score: u8, width: usize) -> Vec<Span<'static>> {
+fn threshold_gauge(score: u8, shows_small: bool, width: usize) -> Vec<Span<'static>> {
     let threshold = MOTION_THRESHOLD as usize * width / 100;
     let small = SMALL_THRESHOLD as usize * width / 100;
     let mut spans = vec!["0 ".dim()];
     let filled = (score as f32 / 100.0 * width as f32).round() as usize;
     let color = if score >= MOTION_THRESHOLD {
         Color::Red
-    } else if score >= SMALL_THRESHOLD {
+    } else if shows_small && score >= SMALL_THRESHOLD {
         Color::Yellow
     } else {
         Color::Green
     };
     for cell in 0..width {
-        if cell == threshold || cell == small {
+        if cell == threshold || (shows_small && cell == small) {
             spans.push("┃".yellow());
         }
         spans.push(if cell < filled {
@@ -427,7 +431,7 @@ fn draw_motion(frame: &mut Frame, area: Rect, app: &App) {
     let history: Vec<f32> = app
         .motion_history
         .iter()
-        .map(|(_, score)| *score as f32)
+        .map(|(_, score, _)| *score as f32)
         .collect();
     let width = area.width.saturating_sub(19) as usize;
     let pairs = vec![

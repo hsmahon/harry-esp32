@@ -304,7 +304,7 @@ pub struct App {
     pub total_packets: u64,
     pub peak_packets: u32,
     pub presence: Presence,
-    pub motion_history: VecDeque<(f64, u8)>,
+    pub motion_history: VecDeque<(f64, u8, bool)>,
     pub scanned_at: Option<f64>,
     pub active: ActiveTable,
     pub wifi_view: View,
@@ -627,18 +627,22 @@ impl App {
             return;
         }
         self.motion_updated = now;
-        let has_csi = self.csi.back().is_some_and(|(time, _)| now - time <= 1.2);
-        let csi = if has_csi {
-            self.sensor.score(now, self.sensitivity)
-        } else {
-            0
-        };
+        let is_receiving = self.csi.back().is_some_and(|(time, _)| now - time <= 1.2);
+        let reading = self
+            .sensor
+            .score(now, self.sensitivity)
+            .filter(|_| is_receiving);
+        let has_csi = reading.is_some();
+        let csi = reading.unwrap_or(0);
         let traffic = signal::traffic_change(&self.same_channel(1.0), &self.same_channel(6.0));
         let bluetooth = self.bluetooth_motion();
-        let target = if has_csi {
-            (CSI_WEIGHT * csi as f32 + BLUETOOTH_WEIGHT * bluetooth as f32).max(csi as f32)
-        } else {
+        let blend = CSI_WEIGHT * csi as f32 + BLUETOOTH_WEIGHT * bluetooth as f32;
+        let target = if !has_csi {
             traffic.max(bluetooth) as f32
+        } else if csi >= SMALL_THRESHOLD || blend >= MOTION_THRESHOLD as f32 {
+            blend.max(csi as f32)
+        } else {
+            blend.min(SMALL_THRESHOLD as f32 - 1.0)
         };
         let speed = if target > self.smoothed_motion {
             0.7
@@ -647,7 +651,7 @@ impl App {
         };
         self.smoothed_motion += speed * (target - self.smoothed_motion);
         let fused = signal::score(self.smoothed_motion);
-        let is_small = has_csi && csi >= SMALL_THRESHOLD;
+        let is_small = has_csi && fused >= SMALL_THRESHOLD;
         if fused >= MOTION_THRESHOLD || is_small {
             self.last_motion = Some(now);
         }
@@ -675,9 +679,10 @@ impl App {
             bluetooth,
             has_csi,
         };
-        self.motion_history.push_back((now, fused));
         self.motion_history
-            .retain(|(time, _)| now - time <= PRESENCE_HOLD);
+            .push_back((now, fused, is_small || fused >= MOTION_THRESHOLD));
+        self.motion_history
+            .retain(|(time, ..)| now - time <= PRESENCE_HOLD);
     }
 
     pub fn live_within(&self, seconds: f64) -> Vec<&Live> {
@@ -739,7 +744,7 @@ impl App {
     pub fn peak_motion(&self) -> u8 {
         self.motion_history
             .iter()
-            .map(|(_, score)| *score)
+            .map(|(_, score, _)| *score)
             .max()
             .unwrap_or(0)
     }
@@ -748,7 +753,7 @@ impl App {
         let moving = self
             .motion_history
             .iter()
-            .filter(|(_, score)| *score >= SMALL_THRESHOLD)
+            .filter(|(_, _, is_moving)| *is_moving)
             .count();
         100 * moving / self.motion_history.len().max(1)
     }
@@ -1181,6 +1186,21 @@ mod tests {
         app.now += 10.0;
         app.refresh();
         assert_eq!(app.presence.status, Status::Waiting);
+    }
+
+    #[test]
+    fn sparse_csi_falls_back_to_other_signals() {
+        let (mut app, _sent) = app(None);
+        let iq = "0120".repeat(64);
+        for i in 0..20 {
+            feed(
+                &mut app,
+                i as f64,
+                &format!("CSI,{},11,-60,-95,0,{iq}", i * 1000),
+            );
+            app.refresh();
+            assert!(!app.presence.has_csi);
+        }
     }
 
     #[test]

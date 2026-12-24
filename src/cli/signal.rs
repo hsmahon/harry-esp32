@@ -5,6 +5,8 @@ use crate::protocol::{active_subcarriers, Csi, Live, SUBCARRIERS};
 const HISTORY: usize = 12;
 const MOTION_WINDOW_MS: u32 = 2000;
 const MOTION_BIN_MS: u32 = 200;
+const SPARSE_BIN_MS: u32 = 400;
+const SPARSE_FRAMES: usize = 40;
 const USUAL_SECONDS: usize = 300;
 
 pub fn mean(values: &[f32]) -> f32 {
@@ -219,10 +221,10 @@ impl MotionSensor {
         self.frames.push_back((csi.ms, shape));
     }
 
-    pub fn score(&mut self, now: f64, sensitivity: u8) -> u8 {
+    pub fn score(&mut self, now: f64, sensitivity: u8) -> Option<u8> {
         let Some(change) = self.change_over_noise() else {
             self.times_usual = 0.0;
-            return 0;
+            return None;
         };
         let level = change.max(1.0).log2();
         if now - self.sampled_at >= 1.0 {
@@ -234,7 +236,7 @@ impl MotionSensor {
         }
         let above_usual = level - self.usual_level();
         self.times_usual = above_usual.exp2();
-        score(2.0 * sensitivity as f32 * above_usual)
+        Some(score(2.0 * sensitivity as f32 * above_usual))
     }
 
     fn usual_level(&self) -> f32 {
@@ -248,15 +250,20 @@ impl MotionSensor {
 
     fn change_over_noise(&self) -> Option<f32> {
         let newest = self.frames.back()?.0;
-        let mut bins: Vec<Vec<&Shape>> =
-            vec![Vec::new(); (MOTION_WINDOW_MS / MOTION_BIN_MS) as usize];
+        let is_sparse = self.frames.len() < SPARSE_FRAMES;
+        let bin_ms = if is_sparse {
+            SPARSE_BIN_MS
+        } else {
+            MOTION_BIN_MS
+        };
+        let mut bins: Vec<Vec<&Shape>> = vec![Vec::new(); (MOTION_WINDOW_MS / bin_ms) as usize];
         for (ms, shape) in &self.frames {
-            if let Some(bin) = bins.get_mut(((newest - ms) / MOTION_BIN_MS) as usize) {
+            if let Some(bin) = bins.get_mut(((newest - ms) / bin_ms) as usize) {
                 bin.push(shape);
             }
         }
         bins.retain(|bin| bin.len() >= 2);
-        if bins.len() < 5 {
+        if bins.len() < 4 {
             return None;
         }
         let (mut change, mut noise) = (0.0, 0.0);
@@ -376,7 +383,7 @@ mod tests {
         for ms in (from * 1000..to * 1000).step_by(20) {
             let seconds = ms as f32 / 1000.0;
             sensor.push(&frame(ms, 1.0 + (seconds / 9.0).sin() * 0.2, tilt(seconds)));
-            latest = sensor.score(seconds as f64, 5);
+            latest = sensor.score(seconds as f64, 5).unwrap_or(0);
         }
         latest
     }
@@ -390,6 +397,23 @@ mod tests {
         let large = run(&mut sensor, 35, 40, |s| 15.0 * (s * 4.0).sin());
         assert!(large > small, "{large} vs {small}");
         assert_eq!(run(&mut sensor, 40, 45, |_| 0.0), 0);
+    }
+
+    #[test]
+    fn motion_sensor_works_at_low_rates_and_admits_missing_data() {
+        let mut sensor = MotionSensor::default();
+        let mut feed = |from: u32, to: u32, step: usize, swing: f32| {
+            let mut latest = None;
+            for ms in (from..to).step_by(step) {
+                let seconds = ms as f32 / 1000.0;
+                sensor.push(&frame(ms, 1.0, swing * (seconds * 3.0).sin()));
+                latest = sensor.score(seconds as f64, 5);
+            }
+            latest
+        };
+        assert!(feed(0, 20_000, 100, 0.0).is_some_and(|score| score < 15));
+        assert!(feed(20_000, 25_000, 100, 15.0).is_some_and(|score| score >= 15));
+        assert_eq!(feed(30_000, 40_000, 900, 15.0), None);
     }
 
     #[test]
