@@ -860,15 +860,17 @@ fn draw_inspection(frame: &mut Frame, app: &App, inspection: &Inspection) {
         ActiveTable::Bluetooth => match app.devices().into_iter().find(|d| d.mac == inspection.mac)
         {
             Some(device) => {
-                let address = if device.address_type % 2 == 0 {
-                    "fixed"
+                let address = if !device.previous_macs.is_empty() {
+                    format!("random, rotated {}×", device.previous_macs.len())
+                } else if device.address_type % 2 == 0 {
+                    "fixed".into()
                 } else {
-                    "random, may change"
+                    "random, may change".into()
                 };
                 let power = device
                     .tx_power
                     .map_or("not shared".into(), |power| format!("{power} dBm"));
-                let facts = vec![
+                let mut facts = vec![
                     fact("Type", device.kind().into()),
                     fact(
                         "MAC address",
@@ -907,6 +909,9 @@ fn draw_inspection(frame: &mut Frame, app: &App, inspection: &Inspection) {
                         ),
                     ),
                 ];
+                if let Some(name) = &device.enrolled_as {
+                    facts.insert(2, fact("Enrolled", format!("{name} (IRK matched)")));
+                }
                 (device.label(), facts)
             }
             None => (
@@ -1234,6 +1239,37 @@ mod tests {
         ] {
             assert!(screen.contains(text), "missing {text}");
         }
+    }
+
+    #[test]
+    fn ble_inspection_shows_enrollment_and_rotation() {
+        let (line_tx, lines) = std::sync::mpsc::channel();
+        let (commands, _command_rx) = std::sync::mpsc::channel();
+        let source = crate::source::Source {
+            name: "test".into(),
+            lines,
+            commands,
+        };
+        let mut app = App::new(source, None, "unused".into(), None);
+        let irk = [0x45; 16];
+        app.enroll(crate::irk::EnrolledDevice {
+            name: "Personal sensor".into(),
+            irk,
+        });
+        for nonce in [1, 2] {
+            let mac = crate::irk::generate_rpa(&irk, [0, 0, nonce]);
+            line_tx
+                .send(format!("BLE,1,{mac},-55,127,1,0,,Sensor"))
+                .unwrap();
+        }
+        app.update();
+        app.switch_table();
+        app.inspect();
+        let mut terminal = Terminal::new(TestBackend::new(150, 56)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("Personal sensor (IRK matched)"));
+        assert!(screen.contains("random, rotated 1×"));
     }
 
     #[test]
