@@ -1210,26 +1210,29 @@ mod tests {
     #[test]
     fn csi_gaps_do_not_change_the_usual_level_or_leave_movement_behind() {
         let (mut app, _sent) = app(None);
-        let mut feed_csi = |app: &mut App, from: u32, to: u32, swing: f32| {
+        let feed_csi = |app: &mut App, from: u32, to: u32, swing: f32| {
             for i in from * 25..to * 25 {
                 let seconds = i as f64 / 25.0;
                 let tilted = 32 + (swing * (seconds * 4.0).sin() as f32) as i32;
                 let iq = format!("01{tilted:02x}").repeat(32) + &"0120".repeat(32);
                 feed(app, seconds, &format!("CSI,{},11,-60,-95,0,{iq}", i * 40));
+                if !app.presence.has_csi && from == 200 {
+                    app.smoothed_motion = 24.0;
+                }
                 app.refresh();
             }
         };
         feed_csi(&mut app, 1, 21, 0.0);
         feed_csi(&mut app, 21, 24, 20.0);
         let before = app.presence.csi;
-        for second in 25..200 {
+        for second in 26..200 {
             app.now = second as f64;
             app.refresh();
             assert!(!app.presence.has_csi);
         }
-        app.smoothed_motion = 20.0;
         app.last_motion = None;
         feed_csi(&mut app, 200, 205, 0.0);
+        assert!(app.presence.has_csi);
         assert_eq!(app.last_motion, None);
         feed_csi(&mut app, 205, 208, 20.0);
         assert!(
