@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::irk::{read_irks, EnrolledDevice, IrkRegistry};
 use crate::protocol::{
     parse, Advert, Csi, Finding, Live, Message, ScannedRouter, Sender, WifiFrame,
 };
@@ -61,6 +62,8 @@ impl Zone {
 pub struct Device {
     pub mac: String,
     pub name: String,
+    pub enrolled_as: Option<String>,
+    pub previous_macs: Vec<String>,
     pub vendor_id: String,
     pub rssi: Rssi,
     pub estimate: Estimate,
@@ -94,9 +97,14 @@ impl Device {
     }
 
     fn calibration_key(&self) -> &str {
-        [&self.name, &self.vendor_id]
-            .into_iter()
-            .find(|key| !key.is_empty())
+        self.enrolled_as
+            .as_deref()
+            .or_else(|| {
+                [&self.name, &self.vendor_id]
+                    .into_iter()
+                    .map(String::as_str)
+                    .find(|key| !key.is_empty())
+            })
             .unwrap_or(&self.mac)
     }
 
@@ -262,6 +270,7 @@ pub struct Service {
 
 pub struct Inspection {
     pub mac: String,
+    target_mac: String,
     pub table: ActiveTable,
     pub status: String,
     pub is_running: bool,
@@ -277,6 +286,7 @@ pub struct Inspection {
 pub struct App {
     source: Source,
     calibrated: HashMap<String, f32>,
+    irks: IrkRegistry,
     router_distance: Option<f32>,
     router_offset: Option<f32>,
     connecting: Option<(String, f64)>,
@@ -325,6 +335,7 @@ impl App {
             notice: format!("Waiting for {}", source.name),
             source,
             calibrated: read_calibration(&data_dir),
+            irks: read_irks(&data_dir),
             router_distance,
             router_offset: None,
             connecting: None,
@@ -362,6 +373,10 @@ impl App {
         };
         app.configure_board();
         app
+    }
+
+    pub fn enroll(&mut self, device: EnrolledDevice) {
+        self.irks.enroll(device);
     }
 
     fn send(&self, command: String) {
@@ -565,13 +580,42 @@ impl App {
     fn on_advert(&mut self, advert: Advert) {
         let now = self.now;
         self.adverts.push_back(now);
-        self.unique_devices.insert(advert.mac.clone());
+        let enrolled = (advert.address_type % 2 == 1)
+            .then(|| self.irks.resolve(&advert.mac))
+            .flatten()
+            .map(str::to_owned);
+        if let Some(name) = &enrolled {
+            self.unique_devices.insert(format!("irk:{name}"));
+            if !self.devices.contains_key(&advert.mac) {
+                if let Some(old_mac) = self.devices.iter().find_map(|(mac, device)| {
+                    (device.enrolled_as.as_ref() == Some(name)).then(|| mac.clone())
+                }) {
+                    let mut device = self.devices.remove(&old_mac).unwrap();
+                    device.mac.clone_from(&advert.mac);
+                    device.address_type = advert.address_type;
+                    if self.bluetooth_view.selected.as_ref() == Some(&old_mac) {
+                        self.bluetooth_view.selected = Some(advert.mac.clone());
+                    }
+                    if let Some(inspection) = self.inspection.as_mut().filter(|inspection| {
+                        inspection.table == ActiveTable::Bluetooth && inspection.mac == old_mac
+                    }) {
+                        inspection.mac.clone_from(&advert.mac);
+                    }
+                    device.previous_macs.push(old_mac);
+                    self.devices.insert(advert.mac.clone(), device);
+                }
+            }
+        } else {
+            self.unique_devices.insert(advert.mac.clone());
+        }
         let device = self
             .devices
             .entry(advert.mac.clone())
             .or_insert_with(|| Device {
                 mac: advert.mac,
                 name: String::new(),
+                enrolled_as: None,
+                previous_macs: Vec::new(),
                 vendor_id: String::new(),
                 rssi: Rssi::default(),
                 estimate: Estimate {
@@ -589,6 +633,12 @@ impl App {
             });
         if !advert.name.is_empty() {
             device.name = advert.name;
+        }
+        if let Some(name) = enrolled {
+            if device.name.is_empty() {
+                device.name.clone_from(&name);
+            }
+            device.enrolled_as = Some(name);
         }
         if !advert.vendor_id.is_empty() {
             device.vendor_id = advert.vendor_id;
@@ -889,6 +939,7 @@ impl App {
         };
         let mut inspection = Inspection {
             mac: mac.clone(),
+            target_mac: mac.clone(),
             table: self.active,
             status: String::new(),
             is_running: false,
@@ -1004,17 +1055,24 @@ impl App {
         if matches!(finding, Finding::Done(_)) {
             self.connecting.take_if(|(target, _)| *target == mac);
         }
+        let bluetooth_mac = self
+            .inspection
+            .as_ref()
+            .filter(|i| i.table == ActiveTable::Bluetooth && i.target_mac == mac && i.is_running)
+            .map_or(mac.as_str(), |i| i.mac.as_str());
         if let (Finding::Value { uuid, bytes }, Some(device)) =
-            (&finding, self.devices.get_mut(&mac))
+            (&finding, self.devices.get_mut(bluetooth_mac))
         {
-            if device.name.is_empty() && matches!(uuid.as_str(), "2a00" | "2a24") {
+            if (device.name.is_empty() || device.enrolled_as.as_ref() == Some(&device.name))
+                && matches!(uuid.as_str(), "2a00" | "2a24")
+            {
                 device.name = services::decode(uuid, bytes);
             }
         }
         let Some(inspection) = self
             .inspection
             .as_mut()
-            .filter(|i| i.mac == mac && i.is_running)
+            .filter(|i| i.target_mac == mac && i.is_running)
         else {
             return;
         };
@@ -1160,6 +1218,77 @@ mod tests {
         assert!((devices[1].level + 63.913).abs() < 0.001);
         assert!(devices[1].rssi.is_moving() && !devices[0].rssi.is_moving());
         assert_eq!(app.bluetooth_motion(), 38);
+    }
+
+    #[test]
+    fn enrolled_ble_device_survives_address_rotation() {
+        let (mut app, sent) = app(None);
+        let irk = [0x12; 16];
+        app.enroll(EnrolledDevice {
+            name: "My phone".into(),
+            irk,
+        });
+        let first = crate::irk::generate_rpa(&irk, [0, 1, 2]);
+        let second = crate::irk::generate_rpa(&irk, [0, 3, 4]);
+        feed(&mut app, 1.0, &format!("BLE,1,{first},-60,127,1,1,,"));
+        app.switch_table();
+        app.bluetooth_view.selected = Some(first.clone());
+        app.inspect();
+        assert_eq!(
+            sent.try_iter().last(),
+            Some(format!("INSPECT BLE {first} 1"))
+        );
+        for now in [2.0, 3.0] {
+            feed(&mut app, now, &format!("BLE,2,{second},-64,127,1,1,,"));
+        }
+
+        let device = &app.devices[&second];
+        assert_eq!(app.devices.len(), 1);
+        assert_eq!(device.mac, second);
+        assert_eq!(device.previous_macs, std::slice::from_ref(&first));
+        assert_eq!(device.enrolled_as.as_deref(), Some("My phone"));
+        assert_eq!(device.name, "My phone");
+        assert_eq!(device.first_seen, 1.0);
+        assert_eq!(device.rssi.samples, 3);
+        assert_eq!(app.unique_devices(), 1);
+        assert_eq!(app.bluetooth_view.selected.as_ref(), Some(&second));
+        assert_eq!(app.inspection.as_ref().unwrap().mac, second);
+
+        feed(&mut app, 4.0, &format!("DONE,{first},ok"));
+        assert_eq!(app.inspection.as_ref().unwrap().status, "Finished");
+        assert!(app.connecting.is_none());
+
+        app.now = 400.0;
+        app.refresh();
+        assert!(app.devices.is_empty());
+        feed(&mut app, 401.0, &format!("BLE,3,{first},-60,127,1,1,,"));
+        assert_eq!(app.unique_devices(), 1);
+    }
+
+    #[test]
+    fn unenrolled_and_public_addresses_are_not_linked() {
+        let (mut app, _sent) = app(None);
+        let irk = [0x12; 16];
+        app.enroll(EnrolledDevice {
+            name: "Enrolled".into(),
+            irk,
+        });
+        for (key, address_type) in [(&irk, 0), (&[0x34; 16], 1)] {
+            for nonce in [1, 2] {
+                let mac = crate::irk::generate_rpa(key, [0, 0, nonce]);
+                feed(
+                    &mut app,
+                    f64::from(nonce),
+                    &format!("BLE,1,{mac},-60,127,{address_type},1,,Unlinked"),
+                );
+            }
+        }
+        assert_eq!(app.devices.len(), 4);
+        assert_eq!(app.unique_devices(), 4);
+        assert!(app
+            .devices
+            .values()
+            .all(|device| device.enrolled_as.is_none() && device.previous_macs.is_empty()));
     }
 
     #[test]
@@ -1336,6 +1465,41 @@ mod tests {
         assert_eq!(app.devices["aabbcc112244"].estimate.distance, before);
         assert_eq!(read_calibration(&folder), app.calibrated);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn enrolled_bluetooth_calibration_survives_inspection_name_change() {
+        let folder = std::env::temp_dir().join(format!(
+            "espresense-enrolled-calibration-{}",
+            std::process::id()
+        ));
+        let (mut app, _sent) = app(None);
+        app.data_dir = folder.clone();
+        let irk = [0x56; 16];
+        app.enroll(EnrolledDevice {
+            name: "My sensor".into(),
+            irk,
+        });
+        let mac = crate::irk::generate_rpa(&irk, [0, 1, 2]);
+        let advert = format!("BLE,1,{mac},-80,127,1,1,,");
+        for i in 0..BLUETOOTH_CALIBRATION_SAMPLES {
+            feed(&mut app, i as f64, &advert);
+        }
+        app.switch_table();
+        app.bluetooth_view.selected = Some(mac.clone());
+        app.calibrate().unwrap();
+        let saved = read_calibration(&folder);
+        std::fs::remove_dir_all(folder).unwrap();
+        assert_eq!(saved, app.calibrated);
+        assert!(saved.contains_key("My sensor"));
+
+        app.inspect();
+        feed(&mut app, 20.0, &format!("VALUE,{mac},2a24,53656e736f72"));
+        feed(&mut app, 21.0, &advert);
+        let device = &app.devices[&mac];
+        assert_eq!(device.name, "Sensor");
+        assert!(device.is_calibrated);
+        assert!((device.estimate.distance - CALIBRATION_FEET * METERS_PER_FOOT).abs() < 0.01);
     }
 
     #[test]

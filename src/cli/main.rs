@@ -1,4 +1,5 @@
 mod app;
+mod irk;
 mod protocol;
 mod services;
 mod signal;
@@ -36,7 +37,7 @@ struct Args {
     #[arg(
         long,
         default_value = "data",
-        help = "Folder for the saved calibration"
+        help = "Folder for saved calibration and BLE enrollments"
     )]
     data_dir: PathBuf,
     #[arg(long, value_parser = feet, requires = "ssid", help = "Real distance to your router, such as 20 or 19ft8in")]
@@ -87,6 +88,12 @@ fn main() -> io::Result<()> {
     };
     let router_distance = args.router_distance.map(|feet| feet * METERS_PER_FOOT);
     let mut app = App::new(source, wifi, args.data_dir, router_distance);
+    if args.mock {
+        app.enroll(irk::EnrolledDevice {
+            name: "Mock enrolled phone".into(),
+            irk: source::MOCK_IRK,
+        });
+    }
     app.sensitivity = args.sensitivity;
 
     let mut terminal = ratatui::init();
