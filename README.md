@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://deepwiki.com/hsmahon/harry-esp32"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki" /></a>
+  <a href="https://deepwiki.com/hsmahon/harry-esp32"><img src="assets/deepwiki-badge.svg" alt="Ask DeepWiki" height="28" /></a>
 </p>
 
 <p align="center">
