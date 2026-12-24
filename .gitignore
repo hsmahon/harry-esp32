@@ -1,0 +1,8 @@
+.pio/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+compile_commands.json
+data/*.csv
+data/room_data.js
