@@ -16,6 +16,7 @@ pub struct Live {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Csi {
+    pub ms: u32,
     pub channel: u8,
     pub rssi: i32,
     pub noise_floor: i32,
@@ -105,7 +106,7 @@ pub fn active_subcarriers() -> impl Iterator<Item = usize> {
 pub fn parse(line: &str) -> Option<Message> {
     let (kind, rest) = line.split_once(',').unwrap_or((line, ""));
     let mut fields = rest.split(',');
-    if matches!(kind, "LIVE" | "CSI" | "BLE" | "WDEV") {
+    if matches!(kind, "LIVE" | "BLE" | "WDEV") {
         next::<u32>(&mut fields)?;
     }
     match kind {
@@ -223,6 +224,7 @@ fn parse_event(rest: &str) -> Option<Message> {
 }
 
 fn parse_csi(fields: &mut Split<char>) -> Option<Message> {
+    let ms = next(fields)?;
     let channel = next(fields)?;
     let rssi = next(fields)?;
     let noise_floor = next(fields)?;
@@ -243,6 +245,7 @@ fn parse_csi(fields: &mut Split<char>) -> Option<Message> {
         (real.hypot(imaginary), imaginary.atan2(real))
     };
     Some(Message::Csi(Box::new(Csi {
+        ms,
         channel,
         rssi,
         noise_floor,

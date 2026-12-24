@@ -7,7 +7,7 @@ use crate::protocol::{
     parse, Advert, Csi, Finding, Live, Message, ScannedRouter, Sender, WifiFrame,
 };
 use crate::services;
-use crate::signal::{self, Estimate, Rssi};
+use crate::signal::{self, Estimate, MotionSensor, Rssi};
 use crate::source::Source;
 use crate::vendors;
 use crate::view::{Entry, View};
@@ -26,11 +26,13 @@ const BLUETOOTH_CALIBRATION_SAMPLES: usize = 8;
 const CALIBRATION_FILE: &str = "calibration.csv";
 const LIVE_HISTORY: f64 = 30.0;
 const CSI_HISTORY: f64 = 5.0;
+pub const DEFAULT_SENSITIVITY: u8 = 5;
 const DATA_TIMEOUT: f64 = 3.0;
 pub const PRESENCE_HOLD: f64 = 60.0;
 pub const MOTION_THRESHOLD: u8 = 25;
-pub const CSI_WEIGHT: f32 = 0.65;
-pub const BLUETOOTH_WEIGHT: f32 = 0.35;
+pub const SMALL_THRESHOLD: u8 = 15;
+const CSI_WEIGHT: f32 = 0.65;
+const BLUETOOTH_WEIGHT: f32 = 0.35;
 pub const METERS_PER_FOOT: f32 = 0.3048;
 pub const ROOM_FEET: f32 = 25.0;
 const CALIBRATION_FEET: f32 = 3.0;
@@ -229,6 +231,7 @@ impl WifiDevice {
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum Status {
     Motion,
+    Small,
     Present,
     Quiet,
     #[default]
@@ -284,6 +287,8 @@ pub struct App {
     smoothed_motion: f32,
     pub last_motion: Option<f64>,
     motion_updated: f64,
+    pub sensor: MotionSensor,
+    pub sensitivity: u8,
     unique_devices: HashSet<String>,
     devices: HashMap<String, Device>,
     wifi_devices: HashMap<String, WifiDevice>,
@@ -299,7 +304,7 @@ pub struct App {
     pub total_packets: u64,
     pub peak_packets: u32,
     pub presence: Presence,
-    pub motion_history: VecDeque<(f64, u8)>,
+    pub motion_history: VecDeque<(f64, u8, bool)>,
     pub scanned_at: Option<f64>,
     pub active: ActiveTable,
     pub wifi_view: View,
@@ -330,6 +335,8 @@ impl App {
             smoothed_motion: 0.0,
             last_motion: None,
             motion_updated: 0.0,
+            sensor: MotionSensor::default(),
+            sensitivity: DEFAULT_SENSITIVITY,
             unique_devices: HashSet::new(),
             devices: HashMap::new(),
             wifi_devices: HashMap::new(),
@@ -438,6 +445,7 @@ impl App {
             }
             Message::Csi(csi) => {
                 push_capped(&mut self.energy, signal::mean(&csi.amplitudes), 60);
+                self.sensor.push(&csi);
                 self.csi.push_back((self.now, *csi));
             }
             Message::Advert(advert) => self.on_advert(advert),
@@ -619,21 +627,27 @@ impl App {
             return;
         }
         self.motion_updated = now;
-        let frames: Vec<&Csi> = self
-            .csi
-            .iter()
-            .filter(|(t, _)| now - t <= 1.2)
-            .map(|(_, csi)| csi)
-            .collect();
-        let csi = signal::csi_change(&frames);
+        let is_receiving = self.csi.back().is_some_and(|(time, _)| now - time <= 1.2);
+        let reading = if is_receiving {
+            self.sensor.score(now, self.sensitivity)
+        } else {
+            None
+        };
+        let has_csi = reading.is_some();
+        let csi = reading.unwrap_or(0);
         let traffic = signal::traffic_change(&self.same_channel(1.0), &self.same_channel(6.0));
         let bluetooth = self.bluetooth_motion();
-        let has_csi = !frames.is_empty();
-        let target = if has_csi {
-            CSI_WEIGHT * csi as f32 + BLUETOOTH_WEIGHT * bluetooth as f32
-        } else {
+        let blend = CSI_WEIGHT * csi as f32 + BLUETOOTH_WEIGHT * bluetooth as f32;
+        let target = if !has_csi {
             traffic.max(bluetooth) as f32
+        } else if csi >= SMALL_THRESHOLD || blend >= MOTION_THRESHOLD as f32 {
+            blend.max(csi as f32)
+        } else {
+            blend.min(SMALL_THRESHOLD as f32 - 1.0)
         };
+        if has_csi && !self.presence.has_csi && target < SMALL_THRESHOLD as f32 {
+            self.smoothed_motion = self.smoothed_motion.min(target);
+        }
         let speed = if target > self.smoothed_motion {
             0.7
         } else {
@@ -641,7 +655,8 @@ impl App {
         };
         self.smoothed_motion += speed * (target - self.smoothed_motion);
         let fused = signal::score(self.smoothed_motion);
-        if fused >= MOTION_THRESHOLD {
+        let is_small = has_csi && fused >= SMALL_THRESHOLD;
+        if fused >= MOTION_THRESHOLD || is_small {
             self.last_motion = Some(now);
         }
         let newest = [
@@ -655,7 +670,8 @@ impl App {
             .any(|time| now - time <= DATA_TIMEOUT);
         let status = match self.last_motion {
             _ if !has_data => Status::Waiting,
-            Some(time) if time == now => Status::Motion,
+            _ if fused >= MOTION_THRESHOLD => Status::Motion,
+            _ if is_small => Status::Small,
             Some(time) if now - time <= PRESENCE_HOLD => Status::Present,
             _ => Status::Quiet,
         };
@@ -667,9 +683,10 @@ impl App {
             bluetooth,
             has_csi,
         };
-        self.motion_history.push_back((now, fused));
         self.motion_history
-            .retain(|(time, _)| now - time <= PRESENCE_HOLD);
+            .push_back((now, fused, is_small || fused >= MOTION_THRESHOLD));
+        self.motion_history
+            .retain(|(time, ..)| now - time <= PRESENCE_HOLD);
     }
 
     pub fn live_within(&self, seconds: f64) -> Vec<&Live> {
@@ -723,10 +740,15 @@ impl App {
         )
     }
 
+    pub fn change_sensitivity(&mut self, delta: i8) {
+        self.sensitivity = self.sensitivity.saturating_add_signed(delta).clamp(1, 10);
+        self.notice = format!("Motion sensitivity {} of 10", self.sensitivity);
+    }
+
     pub fn peak_motion(&self) -> u8 {
         self.motion_history
             .iter()
-            .map(|(_, score)| *score)
+            .map(|(_, score, _)| *score)
             .max()
             .unwrap_or(0)
     }
@@ -735,7 +757,7 @@ impl App {
         let moving = self
             .motion_history
             .iter()
-            .filter(|(_, score)| *score >= MOTION_THRESHOLD)
+            .filter(|(_, _, is_moving)| *is_moving)
             .count();
         100 * moving / self.motion_history.len().max(1)
     }
@@ -1143,23 +1165,24 @@ mod tests {
     #[test]
     fn presence_outlasts_motion_then_clears() {
         let (mut app, _sent) = app(None);
-        let mut run = |from: u32, to: u32, moving: bool| {
-            for i in from..to {
-                let value = if moving && i % 2 == 0 { "0140" } else { "0114" };
-                let iq = format!("{}{}", value.repeat(32), "0120".repeat(32));
+        let mut run = |from: u32, to: u32, swing: f32| {
+            for i in from * 25..to * 25 {
+                let seconds = i as f64 / 25.0;
+                let tilted = 32 + (swing * (seconds * 4.0).sin() as f32) as i32;
+                let iq = format!("01{tilted:02x}").repeat(32) + &"0120".repeat(32);
                 feed(
                     &mut app,
-                    i as f64 * 0.1,
-                    &format!("CSI,{i},11,-60,-95,0,{iq}"),
+                    seconds,
+                    &format!("CSI,{},11,-60,-95,0,{iq}", i * 40),
                 );
                 app.refresh();
             }
             app.presence.status
         };
-        assert_eq!(run(1, 30, false), Status::Quiet);
-        assert_eq!(run(30, 60, true), Status::Motion);
-        assert_eq!(run(60, 200, false), Status::Present);
-        assert_eq!(run(200, 900, false), Status::Quiet);
+        assert_eq!(run(1, 20, 0.0), Status::Quiet);
+        assert_eq!(run(20, 25, 20.0), Status::Motion);
+        assert_eq!(run(25, 60, 0.0), Status::Present);
+        assert_eq!(run(60, 120, 0.0), Status::Quiet);
         assert_eq!(
             (app.peak_motion() < MOTION_THRESHOLD, app.moving_percent()),
             (true, 0)
@@ -1167,6 +1190,56 @@ mod tests {
         app.now += 10.0;
         app.refresh();
         assert_eq!(app.presence.status, Status::Waiting);
+    }
+
+    #[test]
+    fn sparse_csi_falls_back_to_other_signals() {
+        let (mut app, _sent) = app(None);
+        let iq = "0120".repeat(64);
+        for i in 0..20 {
+            feed(
+                &mut app,
+                i as f64,
+                &format!("CSI,{},11,-60,-95,0,{iq}", i * 1000),
+            );
+            app.refresh();
+            assert!(!app.presence.has_csi);
+        }
+    }
+
+    #[test]
+    fn csi_gaps_do_not_change_the_usual_level_or_leave_movement_behind() {
+        let (mut app, _sent) = app(None);
+        let feed_csi = |app: &mut App, from: u32, to: u32, swing: f32| {
+            for i in from * 25..to * 25 {
+                let seconds = i as f64 / 25.0;
+                let tilted = 32 + (swing * (seconds * 4.0).sin() as f32) as i32;
+                let iq = format!("01{tilted:02x}").repeat(32) + &"0120".repeat(32);
+                feed(app, seconds, &format!("CSI,{},11,-60,-95,0,{iq}", i * 40));
+                if !app.presence.has_csi && from == 200 {
+                    app.smoothed_motion = 24.0;
+                }
+                app.refresh();
+            }
+        };
+        feed_csi(&mut app, 1, 21, 0.0);
+        feed_csi(&mut app, 21, 24, 20.0);
+        let before = app.presence.csi;
+        for second in 26..200 {
+            app.now = second as f64;
+            app.refresh();
+            assert!(!app.presence.has_csi);
+        }
+        app.last_motion = None;
+        feed_csi(&mut app, 200, 205, 0.0);
+        assert!(app.presence.has_csi);
+        assert_eq!(app.last_motion, None);
+        feed_csi(&mut app, 205, 208, 20.0);
+        assert!(
+            app.presence.csi + 5 >= before,
+            "{} vs {before}",
+            app.presence.csi
+        );
     }
 
     #[test]

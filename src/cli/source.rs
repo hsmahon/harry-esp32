@@ -114,7 +114,7 @@ pub fn mock() -> Source {
             let ms = step * 20;
             let moving = ms % 20_000 > 12_000;
             let wobble = if moving {
-                rng.gen_range(-12.0..12.0)
+                9.0 * (ms as f32 / 260.0).sin()
             } else {
                 0.0
             };
