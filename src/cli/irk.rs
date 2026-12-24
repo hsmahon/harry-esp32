@@ -16,10 +16,9 @@ pub struct IrkRegistry {
 impl IrkRegistry {
     pub fn enroll(&mut self, device: EnrolledDevice) {
         if !device.name.is_empty()
-            && !self
-                .devices
-                .iter()
-                .any(|d| d.name == device.name || d.irk == device.irk)
+            && !self.devices.iter().any(|d| {
+                d.name == device.name || d.irk == device.irk || d.irk == reversed(&device.irk)
+            })
         {
             self.devices.push(device);
         }
@@ -31,10 +30,10 @@ impl IrkRegistry {
             return None;
         }
         let [a, b, c, d, e, f] = bytes;
-        let mut matches = self
-            .devices
-            .iter()
-            .filter(|device| ah(&device.irk, [a, b, c]) == [d, e, f]);
+        let mut matches = self.devices.iter().filter(|device| {
+            ah(&device.irk, [a, b, c]) == [d, e, f]
+                || ah(&reversed(&device.irk), [a, b, c]) == [d, e, f]
+        });
         let device = matches.next()?;
         if matches.next().is_some() {
             return None;
@@ -75,6 +74,12 @@ fn decode_hex<const N: usize>(mut hex: impl Iterator<Item = u8>) -> Option<[u8; 
     hex.next().is_none().then_some(bytes)
 }
 
+fn reversed(irk: &[u8; 16]) -> [u8; 16] {
+    let mut bytes = *irk;
+    bytes.reverse();
+    bytes
+}
+
 fn ah(irk: &[u8; 16], prand: [u8; 3]) -> [u8; 3] {
     let mut block = aes::Block::default();
     block[13..].copy_from_slice(&prand);
@@ -108,6 +113,22 @@ mod tests {
         assert_eq!(generate_rpa(&irk, [0x70, 0x81, 0x94]), "7081940dfbaa");
         assert_eq!(registry.resolve("7081940dfbaa"), Some("Spec example"));
         assert_eq!(registry.resolve("7081940dfbab"), None);
+    }
+
+    #[test]
+    fn lsb_first_irk_resolves_and_dual_order_enrollment_is_deduplicated() {
+        let mut registry = IrkRegistry::default();
+        registry.enroll(EnrolledDevice {
+            name: "LSB-first".into(),
+            irk: parse_hex_irk("9b7d390aa610103405adc857a33402ec").unwrap(),
+        });
+        assert_eq!(registry.resolve("7081940dfbaa"), Some("LSB-first"));
+        registry.enroll(EnrolledDevice {
+            name: "MSB-first".into(),
+            irk: parse_hex_irk(EXAMPLE).unwrap(),
+        });
+        assert_eq!(registry.devices.len(), 1);
+        assert_eq!(registry.resolve("7081940dfbaa"), Some("LSB-first"));
     }
 
     #[test]
