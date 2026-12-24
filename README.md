@@ -1,159 +1,136 @@
 <p align="center">
   <img src="assets/micro-center-logo.svg" alt="Micro Center" height="54" />
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="assets/arduino-logo.svg" alt="Arduino" height="64" />
 </p>
 
-<h1 align="center">ESP32 Bluetooth &amp; Wi-Fi Network Mapper</h1>
+<h1 align="center">espresense</h1>
 
 <p align="center">
-  Real-time proximity mapping, device discovery, and live motion/presence sensing using an ESP32 over Bluetooth Low Energy (BLE) and 2.4 GHz Wi-Fi.
+  See the Wi-Fi and Bluetooth devices around you, and notice when something moves in the room.
 </p>
 
 ---
 
-## What This Project Is
+## What is this?
 
-This project uses an **ESP32** (`esp32dev`, Arduino framework via PlatformIO) and a live Python terminal dashboard to **map items on and around the network using both Bluetooth and Wi-Fi**:
+An ESP32 is a tiny computer, about the size of a stick of gum, that can hear Wi-Fi and Bluetooth signals. You plug it into your computer with a USB cable, and this app shows you what it hears:
 
-- **Bluetooth Low Energy (BLE) proximity radar:** Continuously runs low-duty passive BLE scans to discover nearby phones, watches, earbuds, laptops, and trackers, identifies device vendors from Bluetooth SIG manufacturer IDs, filters out multipath RSSI fades, and plots estimated distances (`0 m → 15 m`) with movement trends (`▲ closer` / `▼ away` / `• steady`).
-- **Live Wi-Fi network & AP mapping:** Runs 802.11 promiscuous monitoring (auto-hopping channels `1 → 6 → 11` when passive, or locking to your router when connected), captures live per-AP RSSI directly from 802.11 beacons/probe responses, identifies router vendors via BSSID OUI lookup, reports security modes (`OPEN`, `WPA2`, `WPA3`, etc.), signal quality %, channel congestion, and estimated AP distances.
-- **Fused motion & presence detection:** Combines fast-attack/fast-decay Wi-Fi traffic/RSSI & Channel State Information (CSI) changes with simultaneous BLE RSSI shifts to detect room presence and movement in real time.
-- **Multi-grid terminal dashboard (`terminal_app.py`):** Displays a live status banner, Wi-Fi/CSI & BLE KPI grids, motion gauges, packet-rate & RSSI sparklines with explicit units (`pkt/s`, `dBm`, `adv/s`), a 1D proximity radar, and side-by-side BLE & Wi-Fi AP tables.
+- **What's nearby:** phones, watches, doorbells, TVs, routers and more.
+- **Roughly how far away they are**, in feet and inches.
+- **Whether something is moving.** Your body disturbs Wi-Fi signals when you walk around, and the app can pick that up. There's no camera or microphone.
+- **More about a device.** Pick one to see details such as its maker, model or battery level, if it shares them.
 
----
+## What you need
 
-## Hardware Requirements
+- An **ESP32 board** (the common "ESP32 DevKit" kind)
+- A **USB cable that carries data**. Some cables only charge.
+- A computer running **Linux or macOS**
+- Two free tools: [Rust](https://rustup.rs), which builds the app, and [PlatformIO](https://docs.platformio.org/en/latest/core/installation/index.html), which puts the software on the board
 
-- Standard **ESP32 DevKit** (`esp32dev`, e.g., Inland / Micro Center ESP32-WROOM-32 board)
-- USB data cable (micro-USB or USB-C depending on your board)
+## Set it up
 
----
+You only need to do this once. Open a terminal and run each step in order.
 
-## Quick Start — Omarchy Linux
-
-[Omarchy](https://omarchy.org/) is Arch Linux–based, so packages are installed with `pacman` and serial ports appear as `/dev/ttyUSB0` (or `/dev/ttyACM0`).
-
-### 1. Install system dependencies & grant serial port access
+**1. Download the project**
 
 ```bash
-sudo pacman -S --needed python python-pip base-devel usbutils
-sudo usermod -aG uucp "$USER"
-```
-
-> Log out and log back in (or run `newgrp uucp` in your current terminal) so the `uucp` group permission takes effect.
-
-### 2. Clone and set up the Python environment
-
-```bash
-git clone https://github.com/DylGT/harry-esp32.git
+git clone https://github.com/hsmahon/harry-esp32.git
 cd harry-esp32
-python -m venv .venv
-.venv/bin/pip install -r requirements.txt platformio
 ```
 
-### 3. Find your ESP32 serial port & flash the firmware
-
-Plug in the ESP32 and check its device path:
+**2. Plug in the board and put the software on it**
 
 ```bash
-ls -l /dev/ttyUSB* /dev/ttyACM* 2>/dev/null
+pio run -t upload
 ```
 
-Build and flash (replace `/dev/ttyUSB0` if yours differs):
+**3. Build the app**
 
 ```bash
-.venv/bin/pio run -t upload --upload-port /dev/ttyUSB0
+cargo build --release
 ```
 
-### 4. Launch the live dashboard
+> **"Permission denied" on Arch or Omarchy Linux?** Run `sudo usermod -aG uucp "$USER"`, log out, log back in, and try again.
+
+## Start it
+
+Replace `YOUR_WIFI_NAME` with your Wi-Fi's name. The app then asks for the password. Nothing shows as you type, which is normal.
 
 ```bash
-# Passive Wi-Fi + Bluetooth radar (no Wi-Fi password required):
-.venv/bin/python terminal_app.py --port /dev/ttyUSB0 --no-provision
-
-# Full Wi-Fi CSI + Bluetooth radar (prompts for your Wi-Fi password):
-.venv/bin/python terminal_app.py --port /dev/ttyUSB0
+./target/release/espresense --ssid "YOUR_WIFI_NAME"
 ```
 
----
+**Use your 2.4 GHz Wi-Fi.** Many homes have two networks, and the board can't use the one ending in `-5G`.
 
-## Quick Start — macOS
+Other ways to start it:
 
-### 1. Install prerequisites
+| I want to... | Run this |
+| --- | --- |
+| Look around without a board | `./target/release/espresense --mock` |
+| Listen without joining Wi-Fi (motion is much less reliable) | `./target/release/espresense` |
+| Use it on a Mac | Add `--port` and your board's name, such as `--port /dev/cu.usbserial-0001` |
 
-Ensure Python 3.10+ and Xcode Command Line Tools are installed:
+Make the window as big as you can. Some charts only appear when there's room.
 
-```bash
-xcode-select --install 2>/dev/null || true
-brew install python
-```
+## Using it
 
-> If your ESP32 uses a CP210x or CH340 USB-to-serial chip and doesn't show up under `/dev/cu.usbserial-*`, install the Silicon Labs CP210x VCP or WCH CH340 macOS driver and reconnect the board.
+Wi-Fi is on the left and Bluetooth is on the right.
 
-### 2. Clone and set up the Python environment
+| Press | To do this |
+| --- | --- |
+| `Tab` | Switch between the Wi-Fi and Bluetooth lists |
+| `↑` `↓` | Pick a device |
+| `Enter` | See more about it |
+| `Esc` | Close the details |
+| `1` `2` `3` `4` | Sort by name, type, distance or last seen. Press again to reverse |
+| `f` | Show only one type of device |
+| `s` | Look for Wi-Fi routers again |
+| `c` | Teach the app how far away a Bluetooth device is (see below) |
+| `+` `-` | Take more or fewer Wi-Fi motion readings per second |
+| `j` | In the details of a device on another Wi-Fi network, join that network |
+| `q` | Quit |
 
-```bash
-git clone https://github.com/DylGT/harry-esp32.git
-cd harry-esp32
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt platformio
-```
+Only connect to devices and networks that are yours or that you have permission to use.
 
-### 3. Find your ESP32 serial port & flash the firmware
+## What does the motion score mean?
 
-Plug in the ESP32 and list serial ports:
+It shows how much the signals around the board are changing, from 0 to 100. Think of a pond: 0 is still water, and a high number means lots of ripples.
 
-```bash
-ls -l /dev/cu.usbserial-* /dev/cu.SLAB_USBtoUART* 2>/dev/null
-```
+| You see | It means |
+| --- | --- |
+| **MOTION DETECTED** | Something is moving now (the score is 25 or higher) |
+| **PRESENT (STILL)** | Something moved in the last minute |
+| **EMPTY / QUIET** | Nothing has moved for a minute. Someone sitting very still looks the same |
+| **WAITING FOR DATA** | The board isn't sending anything. Check the cable |
 
-Build and flash (defaults to `/dev/cu.usbserial-0001`):
+It isn't a count of people, and it can be wrong. Bluetooth signals sometimes jump on their own and set it off.
 
-```bash
-.venv/bin/pio run -t upload --upload-port /dev/cu.usbserial-0001
-```
+## How accurate are the distances?
 
-### 4. Launch the live dashboard
+They're educated guesses. The app judges distance by how strong a signal is, and walls, furniture and people all weaken signals. That's why each distance comes with a "Likely" range.
 
-```bash
-# Passive Wi-Fi + Bluetooth radar (no Wi-Fi password required):
-.venv/bin/python terminal_app.py --no-provision
+Distances are measured **from the board, not from you**.
 
-# Full Wi-Fi CSI + Bluetooth radar (auto-detects your Wi-Fi SSID and prompts for password):
-.venv/bin/python terminal_app.py
+To improve them:
 
-# Or pass the Wi-Fi password via environment variable:
-WIFI_PASSWORD='your-password' .venv/bin/python terminal_app.py
-```
+- **For a Bluetooth device:** put it 3 feet from the board, wait about 30 seconds, pick it in the list and press `c`. The app remembers this.
+- **For Wi-Fi routers:** measure how far your router is from the board and add it when you start, such as `--router-distance 20` or `--router-distance 19ft8in`.
 
----
+## Common questions
 
-## Useful CLI Options
+**Why isn't my device in the list?**
+It may be off, out of range, on 5 GHz Wi-Fi, or not sending anything right now.
 
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--port` | `/dev/cu.usbserial-0001` | Serial port for the ESP32 (`/dev/ttyUSB0` on Omarchy Linux) |
-| `--no-provision` | off | Run passive Wi-Fi + BLE radar without connecting to an AP |
-| `--ssid` | auto-detected | Target Wi-Fi SSID for CSI monitoring |
-| `--open-network` | off | Connect to an open Wi-Fi network without a password |
-| `--scan-interval` | `0` | Seconds between full Wi-Fi AP scans (`0` = initial scan + live beacons) |
-| `--no-initial-scan` | off | Skip the startup Wi-Fi AP scan |
-| `--tx-power` | `-59.0` | BLE reference RSSI at 1 m (dBm) |
-| `--path-loss` | `2.6` | BLE indoor path-loss exponent |
-| `--wifi-tx-power` | `-38.0` | Wi-Fi 2.4 GHz reference RSSI at 1 m (dBm) |
-| `--wifi-path-loss` | `3.0` | Wi-Fi indoor path-loss exponent |
-| `--ble-ttl` | `30.0` | Seconds before an unseen BLE device drops off the radar |
-| `--ble-log <path>` | none | Log BLE sightings and distance estimates to CSV |
-| `--csv-log <path>` | none | Log Wi-Fi `LIVE` telemetry to CSV |
-| `--csi-log <path>` | none | Log raw Wi-Fi `CSI` frames to CSV |
+**Why do so many say "(no name)"?**
+Many devices, including iPhones, hide their name for privacy. They also change their address often, so one phone can show up more than once.
 
----
+**Why won't a device connect?**
+It may be too far away or already connected to your phone. Move it closer, close its app and try again.
 
-## Project Structure
+**Can I use this as an alarm or safety device?**
+No. It's for learning and fun, and it can miss things.
 
-- `src/main.cpp` — ESP32 Arduino/ESP-IDF firmware (Wi-Fi promiscuous + 802.11 beacon `WDEV` tracker + CSI + continuous low-duty BLE GAP scanner)
-- `platformio.ini` — PlatformIO build & `huge_app.csv` partition configuration for `esp32dev`
-- `terminal_app.py` — Live Rich multi-grid terminal dashboard, RSSI outlier filter, distance estimator, and fused presence/motion engine
-- `build_room.py` & `room_3d.html` — Optional CSI echo-profile processor and Three.js 3D room visualizer
-- `ESP32WiFiMonitor/` — Symlink wrapper for opening `src/main.cpp` in the Arduino IDE
+## What's in this folder?
+
+- `src/firmware`: the software that runs on the board
+- `src/cli`: the app that runs on your computer
+- `ESP32WiFiMonitor`: a shortcut for opening the board's software in the Arduino app

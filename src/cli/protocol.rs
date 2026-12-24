@@ -1,0 +1,339 @@
+use std::str::{FromStr, Split};
+
+pub const SUBCARRIERS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Live {
+    pub channel: u8,
+    pub packets: u32,
+    pub average_rssi: i32,
+    pub max_rssi: i32,
+    pub router_rssi: i32,
+    pub management: u32,
+    pub data: u32,
+    pub control: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Csi {
+    pub channel: u8,
+    pub rssi: i32,
+    pub noise_floor: i32,
+    pub amplitudes: [f32; SUBCARRIERS],
+    pub phases: [f32; SUBCARRIERS],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Advert {
+    pub mac: String,
+    pub rssi: i32,
+    pub tx_power: Option<i32>,
+    pub address_type: u8,
+    pub accepts_connections: bool,
+    pub vendor_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WifiFrame {
+    pub mac: String,
+    pub rssi: i32,
+    pub channel: u8,
+    pub sender: Sender,
+    pub network: String,
+    pub frames: u32,
+    pub sent: u32,
+    pub received: u32,
+    pub standard: u8,
+    pub sleepy: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Sender {
+    Router,
+    Relay,
+    Client,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScannedRouter {
+    pub bssid: String,
+    pub channel: u8,
+    pub rssi: i32,
+    pub security: String,
+    pub ssid: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Message {
+    Boot,
+    Connecting(String),
+    Connected { ip: String, ssid: String },
+    Failed(String),
+    Passive,
+    Scan(usize),
+    Router(ScannedRouter),
+    WifiFrame(WifiFrame),
+    Live(Live),
+    Csi(Box<Csi>),
+    Advert(Advert),
+    Error(String),
+    Inspection { mac: String, finding: Finding },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Finding {
+    Trying(u8),
+    Linked,
+    Service(String),
+    Characteristic { uuid: String, permissions: u8 },
+    Value { uuid: String, bytes: Vec<u8> },
+    Address(String),
+    Port(u16),
+    Detail { name: String, value: String },
+    Done(String),
+}
+
+pub fn is_guard(subcarrier: usize) -> bool {
+    subcarrier == 0 || (27..=37).contains(&subcarrier)
+}
+
+pub fn active_subcarriers() -> impl Iterator<Item = usize> {
+    (0..SUBCARRIERS).filter(|&k| !is_guard(k))
+}
+
+pub fn parse(line: &str) -> Option<Message> {
+    let (kind, rest) = line.split_once(',').unwrap_or((line, ""));
+    let mut fields = rest.split(',');
+    if matches!(kind, "LIVE" | "CSI" | "BLE" | "WDEV") {
+        next::<u32>(&mut fields)?;
+    }
+    match kind {
+        "BOOT" => Some(Message::Boot),
+        "EVENT" => parse_event(rest),
+        "ERROR" => Some(Message::Error(rest.into())),
+        "SCAN" => Some(Message::Scan(next(&mut fields)?)),
+        "LIVE" => Some(Message::Live(Live {
+            channel: next(&mut fields)?,
+            packets: next(&mut fields)?,
+            average_rssi: next(&mut fields)?,
+            max_rssi: next(&mut fields)?,
+            router_rssi: next(&mut fields)?,
+            management: next(&mut fields)?,
+            data: next(&mut fields)?,
+            control: next(&mut fields)?,
+        })),
+        "CSI" => parse_csi(&mut fields),
+        "BLE" => Some(Message::Advert(Advert {
+            mac: mac(fields.next()?)?,
+            rssi: next(&mut fields)?,
+            tx_power: Some(next(&mut fields)?).filter(|&power| power != 127),
+            address_type: next(&mut fields)?,
+            accepts_connections: fields.next()? == "1",
+            vendor_id: fields.next()?.into(),
+            name: fields.next()?.trim().into(),
+        })),
+        "WDEV" => Some(Message::WifiFrame(WifiFrame {
+            mac: mac(fields.next()?)?,
+            rssi: next(&mut fields)?,
+            channel: next(&mut fields)?,
+            sender: match fields.next()? {
+                "B" | "P" => Sender::Router,
+                "D" => Sender::Relay,
+                "C" => Sender::Client,
+                _ => return None,
+            },
+            network: mac(fields.next()?)?,
+            frames: next(&mut fields)?,
+            sent: next(&mut fields)?,
+            received: next(&mut fields)?,
+            standard: next(&mut fields)?,
+            sleepy: fields.next()? == "1",
+        })),
+        "AP" => Some(Message::Router(ScannedRouter {
+            bssid: mac(fields.next()?)?,
+            channel: next(&mut fields)?,
+            rssi: next(&mut fields)?,
+            security: fields.next()?.into(),
+            ssid: fields.next()?.into(),
+        })),
+        "TRYING" | "LINKED" | "SERVICE" | "CHAR" | "VALUE" | "HOST" | "PORT" | "INFO" | "DONE" => {
+            let mac = mac(fields.next()?)?;
+            let first = fields.next()?;
+            let finding = match kind {
+                "TRYING" => Finding::Trying(first.parse().ok()?),
+                "LINKED" => Finding::Linked,
+                "SERVICE" => Finding::Service(first.into()),
+                "CHAR" => Finding::Characteristic {
+                    uuid: first.into(),
+                    permissions: next(&mut fields)?,
+                },
+                "VALUE" => Finding::Value {
+                    uuid: first.into(),
+                    bytes: hex_bytes(fields.next()?)?,
+                },
+                "HOST" => Finding::Address(first.into()),
+                "INFO" => Finding::Detail {
+                    name: first.into(),
+                    value: rest.splitn(3, ',').nth(2)?.into(),
+                },
+                "PORT" => Finding::Port(first.parse().ok()?),
+                _ => Finding::Done(rest.split_once(',')?.1.into()),
+            };
+            Some(Message::Inspection { mac, finding })
+        }
+        _ => None,
+    }
+}
+
+fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect()
+}
+
+fn next<T: FromStr>(fields: &mut Split<char>) -> Option<T> {
+    fields.next()?.parse().ok()
+}
+
+fn mac(text: &str) -> Option<String> {
+    let mac = text.replace(':', "").to_lowercase();
+    (mac.len() == 12 && mac.bytes().all(|b| b.is_ascii_hexdigit())).then_some(mac)
+}
+
+fn parse_event(rest: &str) -> Option<Message> {
+    let (event, detail) = rest.split_once(',').unwrap_or((rest, ""));
+    Some(match event {
+        "CONNECTING" => Message::Connecting(detail.into()),
+        "CONNECTED" => {
+            let (ip, ssid) = detail.split_once(',')?;
+            Message::Connected {
+                ip: ip.into(),
+                ssid: ssid.into(),
+            }
+        }
+        "FAILED" => Message::Failed(detail.into()),
+        "PASSIVE" => Message::Passive,
+        _ => return None,
+    })
+}
+
+fn parse_csi(fields: &mut Split<char>) -> Option<Message> {
+    let channel = next(fields)?;
+    let rssi = next(fields)?;
+    let noise_floor = next(fields)?;
+    let first_word_invalid = fields.next()? == "1";
+    let hex = fields.next()?;
+    if hex.len() != 4 * SUBCARRIERS {
+        return None;
+    }
+    let iq: Vec<f32> = hex_bytes(hex)?
+        .into_iter()
+        .map(|byte| byte as i8 as f32)
+        .collect();
+    let polar = |k: usize| {
+        if first_word_invalid && k < 2 {
+            return (0.0, 0.0);
+        }
+        let (imaginary, real) = (iq[2 * k], iq[2 * k + 1]);
+        (real.hypot(imaginary), imaginary.atan2(real))
+    };
+    Some(Message::Csi(Box::new(Csi {
+        channel,
+        rssi,
+        noise_floor,
+        amplitudes: std::array::from_fn(|k| polar(k).0),
+        phases: std::array::from_fn(|k| polar(k).1),
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_csi() {
+        let line = format!("CSI,42,11,-72,-95,1,{}", "fd04".repeat(64));
+        let Some(Message::Csi(csi)) = parse(&line) else {
+            panic!()
+        };
+        assert_eq!((csi.channel, csi.rssi, csi.noise_floor), (11, -72, -95));
+        assert_eq!(csi.amplitudes[1], 0.0);
+        assert_eq!(csi.amplitudes[2], 5.0);
+        assert!((csi.phases[2] - (-3.0f32).atan2(4.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_damaged_lines() {
+        for line in [
+            "",
+            "noise",
+            "LIVE,1,2",
+            "CSI,42,11,-72,-95,0,fd04",
+            "BLE,1,zz,-60,127,0,1,,",
+            &format!("CSI,42,11,-72,-95,0,{}", "zz".repeat(128)),
+        ] {
+            assert_eq!(parse(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn parses_devices_and_routers() {
+        let Some(Message::Advert(advert)) = parse("BLE,9,aabbcc112233,-60,127,1,1,004c,Phone")
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (
+                advert.tx_power,
+                advert.vendor_id.as_str(),
+                advert.name.as_str()
+            ),
+            (None, "004c", "Phone")
+        );
+        let Some(Message::Router(router)) = parse("AP,20:C0:47:AA:BB:CC,11,-72,WPA2,Home") else {
+            panic!()
+        };
+        assert_eq!(
+            (router.bssid.as_str(), router.ssid.as_str()),
+            ("20c047aabbcc", "Home")
+        );
+    }
+
+    #[test]
+    fn parses_inspection_results() {
+        let finding = |line: &str| match parse(line) {
+            Some(Message::Inspection { finding, .. }) => finding,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(finding("LINKED,aabbcc112233,"), Finding::Linked);
+        assert_eq!(
+            finding("VALUE,aabbcc112233,2a19,57"),
+            Finding::Value {
+                uuid: "2a19".into(),
+                bytes: vec![0x57]
+            }
+        );
+        assert_eq!(
+            finding("INFO,aabbcc112233,Called,Den, upstairs"),
+            Finding::Detail {
+                name: "Called".into(),
+                value: "Den, upstairs".into()
+            }
+        );
+        assert_eq!(finding("PORT,aabbcc112233,80"), Finding::Port(80));
+        assert_eq!(
+            finding("DONE,aabbcc112233,busy, try again"),
+            Finding::Done("busy, try again".into())
+        );
+    }
+
+    #[test]
+    fn guard_subcarriers_leave_52_active() {
+        assert_eq!(active_subcarriers().count(), 52);
+    }
+}

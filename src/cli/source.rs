@@ -1,0 +1,147 @@
+use rand::Rng;
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+const BAUD: u32 = 921_600;
+
+pub struct Source {
+    pub name: String,
+    pub lines: Receiver<String>,
+    pub commands: Sender<String>,
+}
+
+pub fn serial(port: &str) -> io::Result<Source> {
+    let mut writer = serialport::new(port, BAUD)
+        .timeout(Duration::from_millis(100))
+        .open()
+        .map_err(|error| io::Error::other(format!("cannot open {port}: {error}")))?;
+    let mut reader = BufReader::new(writer.try_clone()?);
+    let (line_tx, lines) = channel();
+    let (commands, command_rx) = channel::<String>();
+
+    thread::spawn(move || {
+        for command in command_rx {
+            if writer.write_all(format!("{command}\n").as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        loop {
+            match reader.read_until(b'\n', &mut buffer) {
+                Ok(0) => {}
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buffer).trim_end().to_string();
+                    buffer.clear();
+                    if line_tx.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::TimedOut => {}
+                Err(error) => {
+                    let _ = line_tx.send(format!("ERROR,serial connection lost: {error}"));
+                    break;
+                }
+            }
+        }
+    });
+    Ok(Source {
+        name: port.into(),
+        lines,
+        commands,
+    })
+}
+
+pub fn mock() -> Source {
+    let (line_tx, lines) = channel();
+    let (commands, _) = channel();
+    thread::spawn(move || {
+        let mut rng = rand::thread_rng();
+        let setup = [
+            "EVENT,CONNECTED,192.168.1.42,Mock Network",
+            "SCAN,3",
+            "AP,20:C0:47:00:00:01,11,-58,WPA2,Mock Network",
+            "AP,54:07:7D:00:00:02,3,-76,WPA2/3,Neighbor",
+            "AP,00:11:22:00:00:03,6,-84,OPEN,",
+        ];
+        for line in setup {
+            let _ = line_tx.send(line.into());
+        }
+        for step in 0u32.. {
+            let ms = step * 20;
+            let moving = ms % 20_000 > 12_000;
+            let wobble = if moving {
+                rng.gen_range(-12.0..12.0)
+            } else {
+                0.0
+            };
+            let mut lines = Vec::new();
+            let iq: String = (0..64)
+                .map(|k| {
+                    let guard = k == 0 || (27..=37).contains(&k);
+                    let shape =
+                        30.0 + 12.0 * (k as f32 / 9.0).sin() + wobble * (k as f32 / 20.0).cos();
+                    let amplitude = if guard {
+                        1.0
+                    } else {
+                        shape + rng.gen_range(-0.5..0.5)
+                    };
+                    let (imaginary, real) = (k as f32 / 8.0).sin_cos();
+                    format!(
+                        "{:02x}{:02x}",
+                        (amplitude * imaginary) as i8,
+                        (amplitude * real) as i8
+                    )
+                })
+                .collect();
+            lines.push(format!("CSI,{ms},11,-58,-95,0,{iq}"));
+            if step % 5 == 0 {
+                let (management, data) = (rng.gen_range(2..5), rng.gen_range(4..8));
+                let packets = management + data + 1;
+                lines.push(format!(
+                    "LIVE,{ms},11,{packets},-66,-52,-58,{management},{data},1"
+                ));
+            }
+            if step % 15 == 0 {
+                let mut advert = |mac: &str, level: i32, swing: i32, rest: &str| {
+                    let rssi = level + rng.gen_range(-swing..=swing);
+                    lines.push(format!("BLE,{ms},{mac},{rssi},127,{rest}"));
+                };
+                advert(
+                    "aabbcc112233",
+                    -60,
+                    if moving { 7 } else { 1 },
+                    "1,1,004c,Phone",
+                );
+                advert("ddeeff112233", -74, 1, "0,0,0075,Television");
+                advert("112233445566", -86, 1, "1,1,,");
+            }
+            if step % 25 == 0 {
+                lines.push(format!(
+                    "WDEV,{ms},20c047000001,{},11,B,20c047000001,3,900,0,0,0",
+                    rng.gen_range(-60..-56)
+                ));
+                lines.push(format!(
+                    "WDEV,{ms},649a63000004,{},11,C,20c047000001,4,5200,800,1,1",
+                    rng.gen_range(-64..-60)
+                ));
+                lines.push(format!(
+                    "WDEV,{ms},54077d000002,{},3,B,54077d000002,3,900,0,0,0",
+                    rng.gen_range(-78..-74)
+                ));
+            }
+            if lines.into_iter().any(|line| line_tx.send(line).is_err()) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    Source {
+        name: "mock data".into(),
+        lines,
+        commands,
+    }
+}

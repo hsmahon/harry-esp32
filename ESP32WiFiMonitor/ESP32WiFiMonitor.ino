@@ -1,1 +1,1 @@
-../src/main.cpp
+../src/firmware/main.cpp

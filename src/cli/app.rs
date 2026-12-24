@@ -1,0 +1,1351 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crate::protocol::{
+    parse, Advert, Csi, Finding, Live, Message, ScannedRouter, Sender, WifiFrame,
+};
+use crate::services;
+use crate::signal::{self, Estimate, Rssi};
+use crate::source::Source;
+use crate::vendors;
+use crate::view::{Entry, View};
+
+pub const DEVICE_TIMEOUT: f64 = 60.0;
+const NAMED_DEVICE_TIMEOUT: f64 = 300.0;
+const WIFI_TIMEOUT: f64 = 300.0;
+pub const TRAFFIC_HISTORY: f64 = 60.0;
+const BLUETOOTH_PATH_LOSS: f32 = 2.6;
+const WIFI_PATH_LOSS: f32 = 3.0;
+const ROUTER_LEVEL_AT_1M: f32 = -38.0;
+const CLIENT_LEVEL_AT_1M: f32 = -45.0;
+const CALIBRATION_SAMPLES: usize = 20;
+const BLUETOOTH_CALIBRATION_SAMPLES: usize = 8;
+const CALIBRATION_FILE: &str = "calibration.csv";
+const LIVE_HISTORY: f64 = 30.0;
+const CSI_HISTORY: f64 = 5.0;
+const DATA_TIMEOUT: f64 = 3.0;
+pub const PRESENCE_HOLD: f64 = 60.0;
+pub const MOTION_THRESHOLD: u8 = 25;
+pub const CSI_WEIGHT: f32 = 0.65;
+pub const BLUETOOTH_WEIGHT: f32 = 0.35;
+pub const METERS_PER_FOOT: f32 = 0.3048;
+pub const ROOM_FEET: f32 = 25.0;
+const CALIBRATION_FEET: f32 = 3.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Zone {
+    Immediate,
+    Near,
+    Room,
+    Far,
+}
+
+impl Zone {
+    pub const ALL: [Zone; 4] = [Zone::Immediate, Zone::Near, Zone::Room, Zone::Far];
+
+    fn at(distance: f32) -> Self {
+        match distance / METERS_PER_FOOT {
+            feet if feet < 3.0 => Zone::Immediate,
+            feet if feet < 10.0 => Zone::Near,
+            feet if feet < ROOM_FEET => Zone::Room,
+            _ => Zone::Far,
+        }
+    }
+}
+
+pub struct Device {
+    pub mac: String,
+    pub name: String,
+    pub vendor_id: String,
+    pub rssi: Rssi,
+    pub estimate: Estimate,
+    pub is_calibrated: bool,
+    pub tx_power: Option<i32>,
+    pub address_type: u8,
+    pub accepts_connections: bool,
+    level: f32,
+    first_seen: f64,
+    jump: f32,
+}
+
+impl Device {
+    fn locate(&mut self, calibrated: &HashMap<String, f32>) {
+        let measured = calibrated.get(self.calibration_key()).copied();
+        self.is_calibrated = measured.is_some();
+        let expected = match self.tx_power {
+            _ if self.is_wearable() => -72.0,
+            Some(power @ -100..=-30) => power as f32,
+            Some(power @ -20..=20) => (power as f32 - 69.0).clamp(-68.0, -48.0),
+            _ => -59.0,
+        };
+        let error = if self.is_calibrated { 4.0 } else { 6.0 };
+        let level = self.rssi.unobstructed();
+        self.estimate = signal::estimate(
+            level,
+            measured.unwrap_or(expected),
+            BLUETOOTH_PATH_LOSS,
+            error,
+        );
+    }
+
+    fn calibration_key(&self) -> &str {
+        [&self.name, &self.vendor_id]
+            .into_iter()
+            .find(|key| !key.is_empty())
+            .unwrap_or(&self.mac)
+    }
+
+    fn is_wearable(&self) -> bool {
+        matches!(
+            self.vendor(),
+            Some("WHOOP" | "Oura" | "Fitbit" | "Garmin" | "Anhui Huami/Amazfit")
+        )
+    }
+
+    pub fn vendor(&self) -> Option<&'static str> {
+        if self.name.starts_with("WHOOP") {
+            return Some("WHOOP");
+        }
+        vendors::bluetooth(&self.vendor_id)
+    }
+
+    pub fn kind(&self) -> &'static str {
+        self.vendor().unwrap_or("Unknown")
+    }
+
+    pub fn mac_address(&self) -> String {
+        let pairs: Vec<&str> = (0..self.mac.len())
+            .step_by(2)
+            .map(|i| &self.mac[i..i + 2])
+            .collect();
+        pairs.join(":").to_uppercase()
+    }
+
+    fn sort_name(&self) -> String {
+        if self.name.is_empty() {
+            format!("\u{ffff}{}", self.mac)
+        } else {
+            self.name.clone()
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match (self.name.is_empty(), self.vendor()) {
+            (false, Some(vendor)) => format!("{} · {vendor}", self.name),
+            (false, None) => self.name.clone(),
+            (true, Some(vendor)) => format!("{vendor} {}", self.mac),
+            (true, None) => self.mac.clone(),
+        }
+    }
+
+    pub fn zone(&self) -> Zone {
+        Zone::at(self.estimate.distance)
+    }
+}
+
+pub struct WifiDevice {
+    pub mac: String,
+    pub is_router: bool,
+    pub ssid: Option<String>,
+    pub network: String,
+    pub security: String,
+    pub channel: u8,
+    pub rssi: Rssi,
+    pub estimate: Estimate,
+    pub first_seen: f64,
+    pub traffic: Traffic,
+}
+
+#[derive(Default)]
+pub struct Traffic {
+    recent: VecDeque<(f64, u32, u32, u32)>,
+    pub sent: u64,
+    pub received: u64,
+    pub is_80211n: bool,
+    pub sleeps: bool,
+}
+
+impl Traffic {
+    fn add(&mut self, now: f64, frame: &WifiFrame) {
+        self.recent
+            .push_back((now, frame.frames, frame.sent, frame.received));
+        self.recent
+            .retain(|(time, ..)| now - time <= TRAFFIC_HISTORY);
+        self.sent += frame.sent as u64;
+        self.received += frame.received as u64;
+        self.is_80211n |= frame.standard > 0;
+        self.sleeps |= frame.sleepy;
+    }
+
+    pub fn per_second(&self, now: f64, seconds: f64) -> (f64, f64, f64) {
+        let recent = self
+            .recent
+            .iter()
+            .filter(|(time, ..)| now - time <= seconds);
+        let (frames, sent, received) = recent.fold((0, 0, 0), |sum, (_, f, s, r)| {
+            (sum.0 + f, sum.1 + s, sum.2 + r)
+        });
+        (
+            frames as f64 / seconds,
+            sent as f64 / seconds,
+            received as f64 / seconds,
+        )
+    }
+
+    pub fn history(&self, now: f64, bars: usize) -> Vec<f32> {
+        let mut history = vec![0.0; bars.max(1)];
+        for (time, _, sent, received) in &self.recent {
+            let age = ((now - time) / TRAFFIC_HISTORY * bars as f64) as usize;
+            let last = history.len() - 1;
+            history[last - age.min(last)] += (sent + received) as f32;
+        }
+        history
+    }
+}
+
+impl WifiDevice {
+    pub fn kind(&self) -> &'static str {
+        if self.is_router {
+            "router"
+        } else {
+            "device"
+        }
+    }
+
+    fn locate(&mut self, router_offset: f32) {
+        let (level_at_1m, error) = if self.is_router {
+            (ROUTER_LEVEL_AT_1M + router_offset, 5.0)
+        } else {
+            (CLIENT_LEVEL_AT_1M, 8.0)
+        };
+        self.estimate =
+            signal::estimate(self.rssi.steady.level, level_at_1m, WIFI_PATH_LOSS, error);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Status {
+    Motion,
+    Present,
+    Quiet,
+    #[default]
+    Waiting,
+}
+
+#[derive(Default)]
+pub struct Presence {
+    pub status: Status,
+    pub fused: u8,
+    pub csi: u8,
+    pub traffic: u8,
+    pub bluetooth: u8,
+    pub has_csi: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ActiveTable {
+    Wifi,
+    Bluetooth,
+}
+
+#[derive(Default)]
+pub struct Service {
+    pub uuid: String,
+    pub characteristics: Vec<(String, u8)>,
+}
+
+pub struct Inspection {
+    pub mac: String,
+    pub table: ActiveTable,
+    pub status: String,
+    pub is_running: bool,
+    pub joinable: Option<String>,
+    pub address: Option<String>,
+    pub ports: Vec<u16>,
+    pub services: Vec<Service>,
+    pub values: Vec<(String, Vec<u8>)>,
+    pub details: Vec<(String, String)>,
+    pub scroll: u16,
+}
+
+pub struct App {
+    source: Source,
+    calibrated: HashMap<String, f32>,
+    router_distance: Option<f32>,
+    router_offset: Option<f32>,
+    wifi: Option<(String, String)>,
+    data_dir: PathBuf,
+    started: Instant,
+    smoothed_motion: f32,
+    pub last_motion: Option<f64>,
+    motion_updated: f64,
+    unique_devices: HashSet<String>,
+    devices: HashMap<String, Device>,
+    wifi_devices: HashMap<String, WifiDevice>,
+    pub now: f64,
+    pub rate_hz: u8,
+    pub link: String,
+    pub ip: Option<String>,
+    pub notice: String,
+    pub live: VecDeque<(f64, Live)>,
+    pub csi: VecDeque<(f64, Csi)>,
+    pub energy: VecDeque<f32>,
+    pub adverts: VecDeque<f64>,
+    pub total_packets: u64,
+    pub peak_packets: u32,
+    pub presence: Presence,
+    pub motion_history: VecDeque<(f64, u8)>,
+    pub scanned_at: Option<f64>,
+    pub active: ActiveTable,
+    pub wifi_view: View,
+    pub bluetooth_view: View,
+    pub inspection: Option<Inspection>,
+    pub password: Option<String>,
+    pub network_name: Option<String>,
+}
+
+impl App {
+    pub fn new(
+        source: Source,
+        wifi: Option<(String, String)>,
+        data_dir: PathBuf,
+        router_distance: Option<f32>,
+    ) -> Self {
+        let app = Self {
+            notice: format!("Waiting for {}", source.name),
+            source,
+            calibrated: read_calibration(&data_dir),
+            router_distance,
+            router_offset: None,
+            wifi,
+            data_dir,
+            started: Instant::now(),
+            smoothed_motion: 0.0,
+            last_motion: None,
+            motion_updated: 0.0,
+            unique_devices: HashSet::new(),
+            devices: HashMap::new(),
+            wifi_devices: HashMap::new(),
+            now: 0.0,
+            rate_hz: 100,
+            link: "waiting".into(),
+            ip: None,
+            live: VecDeque::new(),
+            csi: VecDeque::new(),
+            energy: VecDeque::new(),
+            adverts: VecDeque::new(),
+            total_packets: 0,
+            peak_packets: 0,
+            presence: Presence::default(),
+            motion_history: VecDeque::new(),
+            scanned_at: None,
+            active: ActiveTable::Wifi,
+            wifi_view: View::default(),
+            bluetooth_view: View::default(),
+            inspection: None,
+            password: None,
+            network_name: None,
+        };
+        app.configure_board();
+        app
+    }
+
+    fn send(&self, command: String) {
+        let _ = self.source.commands.send(command);
+    }
+
+    fn configure_board(&self) {
+        self.send(format!("RATE {}", self.rate_hz));
+        self.scan();
+        self.send(match &self.wifi {
+            Some((ssid, password)) => format!("WIFI\t{ssid}\t{password}"),
+            None => "PASSIVE".into(),
+        });
+    }
+
+    pub fn scan(&self) {
+        self.send("SCAN".into());
+    }
+
+    pub fn change_rate(&mut self, delta: i8) {
+        self.rate_hz = self.rate_hz.saturating_add_signed(delta).clamp(10, 100);
+        self.send(format!("RATE {}", self.rate_hz));
+    }
+
+    pub fn ssid(&self) -> Option<&str> {
+        self.wifi.as_ref().map(|(ssid, _)| ssid.as_str())
+    }
+
+    pub fn update(&mut self) {
+        self.now = self.started.elapsed().as_secs_f64();
+        while let Ok(line) = self.source.lines.try_recv() {
+            if let Some(message) = parse(&line) {
+                self.handle(message);
+            }
+        }
+        self.refresh();
+    }
+
+    fn handle(&mut self, message: Message) {
+        match message {
+            Message::Boot => {
+                if let Some(inspection) = self.inspection.as_mut().filter(|i| i.is_running) {
+                    inspection.is_running = false;
+                    inspection.status = "The ESP32 restarted. Press Enter to try again".into();
+                }
+                self.notice = "ESP32 started".into();
+                self.configure_board();
+            }
+            Message::Connecting(ssid) => {
+                self.link = "connecting".into();
+                self.ip = None;
+                self.notice = format!("Connecting to {ssid}");
+            }
+            Message::Connected { ip, ssid } => {
+                self.link = "connected".into();
+                self.ip = Some(ip);
+                self.notice = format!("Connected to {ssid}");
+            }
+            Message::Failed(reason) => {
+                self.link = "disconnected".into();
+                self.ip = None;
+                self.notice = format!("Wi-Fi: {reason}, retrying");
+            }
+            Message::Passive => {
+                self.link = "passive".into();
+                self.ip = None;
+                self.notice = "Listening without joining a network".into();
+            }
+            Message::Error(error) => self.notice = format!("ESP32 error: {error}"),
+            Message::Scan(count) => {
+                self.scanned_at = Some(self.now);
+                self.notice = format!("Scan found {count} networks");
+            }
+            Message::Router(router) => self.on_scanned_router(router),
+            Message::WifiFrame(frame) => self.on_wifi_frame(frame),
+            Message::Live(live) => {
+                self.total_packets += live.packets as u64;
+                self.peak_packets = self.peak_packets.max(live.packets * 10);
+                self.live.push_back((self.now, live));
+            }
+            Message::Csi(csi) => {
+                push_capped(&mut self.energy, signal::mean(&csi.amplitudes), 60);
+                self.csi.push_back((self.now, *csi));
+            }
+            Message::Advert(advert) => self.on_advert(advert),
+            Message::Inspection { mac, finding } => self.on_finding(mac, finding),
+        }
+    }
+
+    fn wifi_device(&mut self, mac: String, rssi: i32, is_router: bool) -> &mut WifiDevice {
+        let now = self.now;
+        let router_offset = self.router_offset.unwrap_or(0.0);
+        let device = self
+            .wifi_devices
+            .entry(mac.clone())
+            .or_insert_with(|| WifiDevice {
+                network: mac.clone(),
+                mac,
+                is_router: false,
+                ssid: None,
+                security: "?".into(),
+                channel: 0,
+                rssi: Rssi::default(),
+                estimate: Estimate {
+                    distance: 0.0,
+                    nearest: 0.0,
+                    farthest: 0.0,
+                },
+                first_seen: now,
+                traffic: Traffic::default(),
+            });
+        device.is_router |= is_router;
+        device.rssi.push(now, rssi);
+        device.locate(router_offset);
+        device
+    }
+
+    fn on_wifi_frame(&mut self, frame: WifiFrame) {
+        if frame.sender == Sender::Relay && !self.wifi_devices.contains_key(&frame.mac) {
+            return;
+        }
+        let now = self.now;
+        let device = self.wifi_device(
+            frame.mac.clone(),
+            frame.rssi,
+            frame.sender == Sender::Router,
+        );
+        device.traffic.add(now, &frame);
+        device.channel = frame.channel;
+        device.network = frame.network;
+        self.calibrate_router();
+    }
+
+    fn on_scanned_router(&mut self, scanned: ScannedRouter) {
+        let device = self.wifi_device(scanned.bssid, scanned.rssi, true);
+        if !scanned.ssid.is_empty() || device.ssid.is_none() {
+            device.ssid = Some(scanned.ssid);
+        }
+        device.security = scanned.security;
+        device.channel = scanned.channel;
+    }
+
+    fn calibrate_router(&mut self) {
+        let (Some(meters), None, Some(ssid)) =
+            (self.router_distance, self.router_offset, self.ssid())
+        else {
+            return;
+        };
+        let own = self
+            .routers()
+            .into_iter()
+            .find(|d| d.ssid.as_deref() == Some(ssid) && d.rssi.samples >= CALIBRATION_SAMPLES);
+        if let Some(router) = own {
+            let expected = ROUTER_LEVEL_AT_1M - 10.0 * WIFI_PATH_LOSS * meters.log10();
+            let offset = router.rssi.steady.level - expected;
+            self.router_offset = Some(offset);
+            self.wifi_devices
+                .values_mut()
+                .for_each(|device| device.locate(offset));
+            self.notice = format!("Router distances calibrated ({offset:+.0} dB)");
+        }
+    }
+
+    pub fn calibrate_selected(&mut self) {
+        self.notice = self.calibrate().unwrap_or_else(|problem| problem);
+    }
+
+    fn calibrate(&mut self) -> Result<String, String> {
+        let selected = self
+            .bluetooth_view
+            .selected
+            .as_ref()
+            .filter(|_| self.active == ActiveTable::Bluetooth);
+        let device = selected
+            .and_then(|mac| self.devices.get(mac))
+            .ok_or("Press Tab for Bluetooth, pick a device with the arrow keys, then press c")?;
+        if device.rssi.samples < BLUETOOTH_CALIBRATION_SAMPLES {
+            return Err(format!(
+                "{} needs a few more seconds of signal, then press c",
+                device.label()
+            ));
+        }
+        let meters = CALIBRATION_FEET * METERS_PER_FOOT;
+        let level_at_1m = device.rssi.unobstructed() + 10.0 * BLUETOOTH_PATH_LOSS * meters.log10();
+        let label = device.label();
+        self.calibrated
+            .insert(device.calibration_key().into(), level_at_1m);
+        for device in self.devices.values_mut() {
+            device.locate(&self.calibrated);
+        }
+        match write_calibration(&self.data_dir, &self.calibrated) {
+            Ok(()) => Ok(format!(
+                "{label} calibrated at {CALIBRATION_FEET:.0} feet and saved"
+            )),
+            Err(error) => Err(format!("{label} calibrated, but not saved: {error}")),
+        }
+    }
+
+    fn on_advert(&mut self, advert: Advert) {
+        let now = self.now;
+        self.adverts.push_back(now);
+        self.unique_devices.insert(advert.mac.clone());
+        let device = self
+            .devices
+            .entry(advert.mac.clone())
+            .or_insert_with(|| Device {
+                mac: advert.mac,
+                name: String::new(),
+                vendor_id: String::new(),
+                rssi: Rssi::default(),
+                estimate: Estimate {
+                    distance: 0.0,
+                    nearest: 0.0,
+                    farthest: 0.0,
+                },
+                level: advert.rssi as f32,
+                is_calibrated: false,
+                tx_power: None,
+                address_type: advert.address_type,
+                accepts_connections: false,
+                first_seen: now,
+                jump: 0.0,
+            });
+        if !advert.name.is_empty() {
+            device.name = advert.name;
+        }
+        if !advert.vendor_id.is_empty() {
+            device.vendor_id = advert.vendor_id;
+        }
+        device.rssi.push(now, advert.rssi);
+        device.jump = (device.rssi.level - device.level).abs();
+        device.level += 0.55 * (device.rssi.level - device.level);
+        device.tx_power = advert.tx_power;
+        device.accepts_connections |= advert.accepts_connections;
+        device.locate(&self.calibrated);
+    }
+
+    fn refresh(&mut self) {
+        let now = self.now;
+        self.devices.retain(|_, device| {
+            let timeout = if device.name.is_empty() {
+                DEVICE_TIMEOUT
+            } else {
+                NAMED_DEVICE_TIMEOUT
+            };
+            now - device.rssi.last_seen <= timeout
+        });
+        self.wifi_devices
+            .retain(|_, device| now - device.rssi.last_seen <= WIFI_TIMEOUT);
+        self.live.retain(|(time, _)| now - time <= LIVE_HISTORY);
+        self.csi.retain(|(time, _)| now - time <= CSI_HISTORY);
+        self.adverts.retain(|time| now - time <= LIVE_HISTORY);
+
+        if now - self.motion_updated < 0.1 && now > 0.0 {
+            return;
+        }
+        self.motion_updated = now;
+        let frames: Vec<&Csi> = self
+            .csi
+            .iter()
+            .filter(|(t, _)| now - t <= 1.2)
+            .map(|(_, csi)| csi)
+            .collect();
+        let csi = signal::csi_change(&frames);
+        let traffic = signal::traffic_change(&self.same_channel(1.0), &self.same_channel(6.0));
+        let bluetooth = self.bluetooth_motion();
+        let has_csi = !frames.is_empty();
+        let target = if has_csi {
+            CSI_WEIGHT * csi as f32 + BLUETOOTH_WEIGHT * bluetooth as f32
+        } else {
+            traffic.max(bluetooth) as f32
+        };
+        let speed = if target > self.smoothed_motion {
+            0.7
+        } else {
+            0.3
+        };
+        self.smoothed_motion += speed * (target - self.smoothed_motion);
+        let fused = signal::score(self.smoothed_motion);
+        if fused >= MOTION_THRESHOLD {
+            self.last_motion = Some(now);
+        }
+        let newest = [
+            self.live.back().map(|(time, _)| *time),
+            self.csi.back().map(|(time, _)| *time),
+            self.adverts.back().copied(),
+        ];
+        let has_data = newest
+            .into_iter()
+            .flatten()
+            .any(|time| now - time <= DATA_TIMEOUT);
+        let status = match self.last_motion {
+            _ if !has_data => Status::Waiting,
+            Some(time) if time == now => Status::Motion,
+            Some(time) if now - time <= PRESENCE_HOLD => Status::Present,
+            _ => Status::Quiet,
+        };
+        self.presence = Presence {
+            status,
+            fused,
+            csi,
+            traffic,
+            bluetooth,
+            has_csi,
+        };
+        self.motion_history.push_back((now, fused));
+        self.motion_history
+            .retain(|(time, _)| now - time <= PRESENCE_HOLD);
+    }
+
+    pub fn live_within(&self, seconds: f64) -> Vec<&Live> {
+        self.live
+            .iter()
+            .filter(|(time, _)| self.now - time <= seconds)
+            .map(|(_, live)| live)
+            .collect()
+    }
+
+    fn same_channel(&self, seconds: f64) -> Vec<&Live> {
+        let current = self.live.back().map(|(_, live)| live.channel);
+        let changed_at = self
+            .live
+            .iter()
+            .rev()
+            .find(|(_, live)| Some(live.channel) != current)
+            .map_or(f64::MIN, |(time, _)| *time);
+        self.live
+            .iter()
+            .filter(|(time, _)| *time > changed_at && self.now - time <= seconds)
+            .map(|(_, live)| live)
+            .collect()
+    }
+
+    fn bluetooth_motion(&self) -> u8 {
+        let nearby: Vec<&Device> = self
+            .devices
+            .values()
+            .filter(|d| d.zone() != Zone::Far && self.now - d.rssi.last_seen <= DEVICE_TIMEOUT)
+            .collect();
+        let arrivals = self.arrivals() as f32;
+        if nearby.is_empty() {
+            return signal::score(arrivals * 10.0);
+        }
+        let fresh: Vec<&&Device> = nearby
+            .iter()
+            .filter(|d| self.now - d.rssi.last_seen <= 1.5)
+            .collect();
+        let jumps: Vec<f32> = fresh.iter().map(|d| d.jump).collect();
+        let largest = jumps.iter().copied().fold(0.0, f32::max);
+        let unsettled = fresh
+            .iter()
+            .filter(|d| d.jump >= 2.0 || d.rssi.recent_deviation(self.now) >= 1.8)
+            .count();
+        let fraction = unsettled as f32 / nearby.len() as f32;
+        signal::score(
+            55.0 * fraction
+                + (largest * 4.0 + signal::mean(&jumps) * 3.0).min(35.0)
+                + (arrivals * 5.0).min(10.0),
+        )
+    }
+
+    pub fn peak_motion(&self) -> u8 {
+        self.motion_history
+            .iter()
+            .map(|(_, score)| *score)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn moving_percent(&self) -> usize {
+        let moving = self
+            .motion_history
+            .iter()
+            .filter(|(_, score)| *score >= MOTION_THRESHOLD)
+            .count();
+        100 * moving / self.motion_history.len().max(1)
+    }
+
+    pub fn arrivals(&self) -> usize {
+        self.devices
+            .values()
+            .filter(|d| self.now - d.first_seen <= 10.0)
+            .count()
+    }
+
+    pub fn devices(&self) -> Vec<&Device> {
+        let mut devices: Vec<&Device> = self.devices.values().collect();
+        devices.sort_by(|a, b| {
+            a.estimate
+                .distance
+                .total_cmp(&b.estimate.distance)
+                .then_with(|| a.mac.cmp(&b.mac))
+        });
+        devices
+    }
+
+    pub fn wifi_devices(&self) -> Vec<&WifiDevice> {
+        let mut devices: Vec<&WifiDevice> = self.wifi_devices.values().collect();
+        devices.sort_by(|a, b| {
+            a.estimate
+                .distance
+                .total_cmp(&b.estimate.distance)
+                .then_with(|| a.mac.cmp(&b.mac))
+        });
+        devices
+    }
+
+    pub fn routers(&self) -> Vec<&WifiDevice> {
+        self.wifi_devices()
+            .into_iter()
+            .filter(|d| d.is_router)
+            .collect()
+    }
+
+    pub fn wifi_label(&self, device: &WifiDevice) -> String {
+        let tail = &device.mac[8..];
+        let maker = || match vendors::hardware(&device.mac) {
+            Some(vendor) => format!("{vendor} {tail}"),
+            None if vendors::is_private(&device.mac) => format!("Private {tail}"),
+            None => device.mac.clone(),
+        };
+        match device.ssid.as_deref() {
+            Some(ssid) if !ssid.is_empty() => ssid.into(),
+            _ if device.is_router => format!("(hidden) {}", maker()),
+            _ => match self
+                .wifi_devices
+                .get(&device.network)
+                .and_then(|r| r.ssid.as_deref())
+            {
+                Some(ssid) if !ssid.is_empty() => format!("{} on {ssid}", maker()),
+                _ => maker(),
+            },
+        }
+    }
+
+    pub fn arranged_wifi(&self) -> Vec<&WifiDevice> {
+        self.wifi_view.arrange(self.wifi_devices(), |device| Entry {
+            name: self.wifi_label(device),
+            kind: device.kind().into(),
+            distance: device.estimate.distance,
+            seen: self.now - device.rssi.last_seen,
+        })
+    }
+
+    pub fn arranged_bluetooth(&self) -> Vec<&Device> {
+        self.bluetooth_view.arrange(self.devices(), |device| Entry {
+            name: device.sort_name(),
+            kind: device.kind().into(),
+            distance: device.estimate.distance,
+            seen: self.now - device.rssi.last_seen,
+        })
+    }
+
+    pub fn active_view(&mut self) -> &mut View {
+        match self.active {
+            ActiveTable::Wifi => &mut self.wifi_view,
+            ActiveTable::Bluetooth => &mut self.bluetooth_view,
+        }
+    }
+
+    pub fn switch_table(&mut self) {
+        self.active = match self.active {
+            ActiveTable::Wifi => ActiveTable::Bluetooth,
+            ActiveTable::Bluetooth => ActiveTable::Wifi,
+        };
+    }
+
+    pub fn next_filter(&mut self) {
+        let kinds = match self.active {
+            ActiveTable::Wifi => self
+                .wifi_devices
+                .values()
+                .map(|d| d.kind().to_string())
+                .collect(),
+            ActiveTable::Bluetooth => self
+                .devices
+                .values()
+                .map(|d| d.kind().to_string())
+                .collect(),
+        };
+        self.active_view().next_filter(kinds);
+    }
+
+    pub fn select(&mut self, delta: isize) {
+        let ids: Vec<String> = match self.active {
+            ActiveTable::Wifi => self.arranged_wifi().iter().map(|d| d.mac.clone()).collect(),
+            ActiveTable::Bluetooth => self
+                .arranged_bluetooth()
+                .iter()
+                .map(|d| d.mac.clone())
+                .collect(),
+        };
+        self.active_view().select(delta, &ids);
+    }
+
+    pub fn inspect(&mut self) {
+        if self.active_view().selected.is_none() {
+            self.select(0);
+        }
+        let Some(mac) = self.active_view().selected.clone() else {
+            return;
+        };
+        let mut inspection = Inspection {
+            mac: mac.clone(),
+            table: self.active,
+            status: String::new(),
+            is_running: false,
+            joinable: None,
+            address: None,
+            ports: Vec::new(),
+            services: Vec::new(),
+            values: Vec::new(),
+            details: Vec::new(),
+            scroll: 0,
+        };
+        let command = match self.active {
+            ActiveTable::Bluetooth => match self.devices.get(&mac) {
+                Some(device) if !device.accepts_connections => Err(
+                    "It is only broadcasting right now, so it cannot be connected to".to_string(),
+                ),
+                Some(device) => Ok(format!("INSPECT BLE {mac} {}", device.address_type)),
+                None => Err("This device is no longer in range".to_string()),
+            },
+            ActiveTable::Wifi => self.wifi_command(&mac, &mut inspection),
+        };
+        match command {
+            Ok(command) => {
+                inspection.is_running = true;
+                inspection.status = match self.active {
+                    ActiveTable::Bluetooth => "Connecting".into(),
+                    ActiveTable::Wifi => "Looking for its address and services, up to 40s".into(),
+                };
+                self.send(command);
+            }
+            Err(reason) => inspection.status = reason,
+        }
+        self.inspection = Some(inspection);
+    }
+
+    fn wifi_command(&self, mac: &str, inspection: &mut Inspection) -> Result<String, String> {
+        let device = self
+            .wifi_devices
+            .get(mac)
+            .ok_or("This device is no longer in range")?;
+        let network = if device.is_router {
+            Some(device)
+        } else {
+            self.wifi_devices.get(&device.network)
+        };
+        let Some(ssid) = network
+            .and_then(|r| r.ssid.as_deref())
+            .filter(|ssid| !ssid.is_empty())
+        else {
+            inspection.joinable = Some(String::new());
+            return Err(
+                "It is on a hidden network. Press j and type the network name to see more".into(),
+            );
+        };
+        if self.link == "connected" && self.ssid() == Some(ssid) {
+            return Ok(format!("INSPECT WIFI {mac} {}", device.kind()));
+        }
+        inspection.joinable = Some(ssid.into());
+        Err(format!(
+            "The ESP32 must be on {ssid} to see services. Press j to join it"
+        ))
+    }
+
+    pub fn start_join(&mut self) {
+        match self
+            .inspection
+            .as_ref()
+            .and_then(|inspection| inspection.joinable.as_deref())
+        {
+            Some("") => self.network_name = Some(String::new()),
+            Some(_) => self.password = Some(String::new()),
+            None => {}
+        }
+    }
+
+    pub fn finish_network_name(&mut self) {
+        let Some(name) = self.network_name.take().filter(|name| !name.is_empty()) else {
+            return;
+        };
+        let Some(inspection) = &mut self.inspection else {
+            return;
+        };
+        let network = self
+            .wifi_devices
+            .get(&inspection.mac)
+            .map(|device| device.network.clone());
+        if let Some(router) = network.and_then(|mac| self.wifi_devices.get_mut(&mac)) {
+            router.ssid = Some(name.clone());
+        }
+        inspection.joinable = Some(name);
+        self.password = Some(String::new());
+    }
+
+    pub fn finish_join(&mut self) {
+        let ssid = self
+            .inspection
+            .as_mut()
+            .and_then(|inspection| inspection.joinable.take());
+        if let (Some(ssid), Some(password)) = (ssid, self.password.take()) {
+            self.send(format!("WIFI\t{ssid}\t{password}"));
+            if let Some(inspection) = &mut self.inspection {
+                inspection.status = format!("Joining {ssid}. Press Enter once it is connected");
+            }
+            self.link = "connecting".into();
+            self.wifi = Some((ssid, password));
+        }
+    }
+
+    fn on_finding(&mut self, mac: String, finding: Finding) {
+        if let (Finding::Value { uuid, bytes }, Some(device)) =
+            (&finding, self.devices.get_mut(&mac))
+        {
+            if device.name.is_empty() && matches!(uuid.as_str(), "2a00" | "2a24") {
+                device.name = services::decode(uuid, bytes);
+            }
+        }
+        let Some(inspection) = self
+            .inspection
+            .as_mut()
+            .filter(|i| i.mac == mac && i.is_running)
+        else {
+            return;
+        };
+        match finding {
+            Finding::Trying(attempt) => {
+                inspection.status = format!("Connecting, try {attempt} of 3, up to 30s each");
+                inspection.services.clear();
+                inspection.values.clear();
+            }
+            Finding::Linked => inspection.status = "Connected, reading services".into(),
+            Finding::Service(uuid) => {
+                inspection.services.push(Service {
+                    uuid,
+                    characteristics: Vec::new(),
+                });
+            }
+            Finding::Characteristic { uuid, permissions } => {
+                if let Some(service) = inspection.services.last_mut() {
+                    service.characteristics.push((uuid, permissions));
+                }
+            }
+            Finding::Value { uuid, bytes } => inspection.values.push((uuid, bytes)),
+            Finding::Address(address) => {
+                inspection.status = "Found it, checking services".into();
+                inspection.address = Some(address);
+            }
+            Finding::Port(port) => inspection.ports.push(port),
+            Finding::Detail { name, value } => {
+                let detail = (name, value);
+                if !inspection.details.contains(&detail) {
+                    inspection.details.push(detail);
+                }
+            }
+            Finding::Done(result) => {
+                inspection.is_running = false;
+                inspection.status = match result.as_str() {
+                    "ok" => "Finished".into(),
+                    reason => format!("Stopped: {reason}"),
+                };
+            }
+        }
+    }
+
+    pub fn unique_devices(&self) -> usize {
+        self.unique_devices.len()
+    }
+
+    pub fn adverts_per_second(&self, seconds: f64) -> f64 {
+        self.adverts
+            .iter()
+            .filter(|time| self.now - *time <= seconds)
+            .count() as f64
+            / seconds
+    }
+
+    pub fn csi_per_second(&self) -> f64 {
+        self.csi
+            .iter()
+            .filter(|(time, _)| self.now - time <= 2.0)
+            .count() as f64
+            / 2.0
+    }
+}
+
+fn push_capped(queue: &mut VecDeque<f32>, value: f32, capacity: usize) {
+    if queue.len() == capacity {
+        queue.pop_front();
+    }
+    queue.push_back(value);
+}
+
+fn read_calibration(data_dir: &Path) -> HashMap<String, f32> {
+    csv::Reader::from_path(data_dir.join(CALIBRATION_FILE))
+        .map(|mut reader| reader.deserialize().filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+fn write_calibration(data_dir: &Path, calibrated: &HashMap<String, f32>) -> std::io::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let mut writer = csv::Writer::from_path(data_dir.join(CALIBRATION_FILE))?;
+    writer.write_record(["device", "level_at_1m"])?;
+    for entry in calibrated {
+        writer.serialize(entry)?;
+    }
+    writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{channel, Receiver};
+
+    fn app(wifi: Option<(String, String)>) -> (App, Receiver<String>) {
+        let (_, lines) = channel();
+        let (commands, sent) = channel();
+        let source = Source {
+            name: "test".into(),
+            lines,
+            commands,
+        };
+        (App::new(source, wifi, "unused".into(), None), sent)
+    }
+
+    fn feed(app: &mut App, now: f64, line: &str) {
+        app.now = now;
+        app.handle(parse(line).unwrap());
+    }
+
+    #[test]
+    fn board_is_configured_at_start_and_after_reboot() {
+        let (mut app, sent) = app(Some(("Home".into(), "secret".into())));
+        let expected = ["RATE 100", "SCAN", "WIFI\tHome\tsecret"];
+        assert_eq!(sent.try_iter().collect::<Vec<_>>(), expected);
+        feed(&mut app, 1.0, "BOOT");
+        assert_eq!(sent.try_iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn passive_mode_is_requested_without_a_network() {
+        let (_app, sent) = app(None);
+        assert_eq!(sent.try_iter().last().unwrap(), "PASSIVE");
+    }
+
+    #[test]
+    fn device_tracking_matches_python_dashboard() {
+        let (mut app, _sent) = app(None);
+        for i in 0..10 {
+            let now = 200.0 + i as f64 * 0.25;
+            feed(
+                &mut app,
+                now,
+                &format!("BLE,{i},aabbcc112233,{},127,0,1,004c,A", -60 - (i % 3) * 4),
+            );
+            feed(&mut app, now, &format!("BLE,{i},aabbcc112244,-65,4,0,1,,B"));
+        }
+        let devices = app.devices();
+        assert_eq!(devices[0].mac_address(), "AA:BB:CC:11:22:44");
+        assert_eq!(
+            devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            ["B", "A"]
+        );
+        assert!((devices[0].estimate.distance - 1.0).abs() < 0.001);
+        assert!((devices[1].level + 63.913).abs() < 0.001);
+        assert!(devices[1].rssi.is_moving() && !devices[0].rssi.is_moving());
+        assert_eq!(app.bluetooth_motion(), 38);
+    }
+
+    #[test]
+    fn presence_outlasts_motion_then_clears() {
+        let (mut app, _sent) = app(None);
+        let mut run = |from: u32, to: u32, moving: bool| {
+            for i in from..to {
+                let value = if moving && i % 2 == 0 { "0140" } else { "0114" };
+                let iq = format!("{}{}", value.repeat(32), "0120".repeat(32));
+                feed(
+                    &mut app,
+                    i as f64 * 0.1,
+                    &format!("CSI,{i},11,-60,-95,0,{iq}"),
+                );
+                app.refresh();
+            }
+            app.presence.status
+        };
+        assert_eq!(run(1, 30, false), Status::Quiet);
+        assert_eq!(run(30, 60, true), Status::Motion);
+        assert_eq!(run(60, 200, false), Status::Present);
+        assert_eq!(run(200, 900, false), Status::Quiet);
+        assert_eq!(
+            (app.peak_motion() < MOTION_THRESHOLD, app.moving_percent()),
+            (true, 0)
+        );
+        app.now += 10.0;
+        app.refresh();
+        assert_eq!(app.presence.status, Status::Waiting);
+    }
+
+    #[test]
+    fn channel_hops_do_not_count_as_motion() {
+        let (mut app, _sent) = app(None);
+        for i in 1..200 {
+            let (channel, rssi, packets) = if i / 40 % 2 == 0 {
+                (1, -90, 2)
+            } else {
+                (11, -60, 30)
+            };
+            feed(
+                &mut app,
+                i as f64 * 0.1,
+                &format!("LIVE,{i},{channel},{packets},{rssi},-50,-127,1,1,0"),
+            );
+            app.refresh();
+            assert_eq!(app.presence.traffic, 0, "sample {i}");
+        }
+    }
+
+    #[test]
+    fn routers_and_their_clients_are_told_apart() {
+        let (mut app, _sent) = app(None);
+        feed(
+            &mut app,
+            1.0,
+            "WDEV,1,20c047aabbcc,-70,11,D,20c047aabbcc,1,100,50,1,1",
+        );
+        assert!(app.wifi_devices().is_empty());
+        feed(&mut app, 1.0, "AP,20c047aabbcc,11,-70,WPA2,Home");
+        feed(
+            &mut app,
+            1.0,
+            "WDEV,1,da5056000004,-55,11,C,20c047aabbcc,1,100,50,1,1",
+        );
+        let labels: Vec<String> = app
+            .wifi_devices()
+            .iter()
+            .map(|d| app.wifi_label(d))
+            .collect();
+        assert_eq!(labels, ["Private 0004 on Home", "Home"]);
+        assert!((app.routers()[0].estimate.distance - 11.659).abs() < 0.001);
+        assert_eq!(app.routers().len(), 1);
+    }
+
+    #[test]
+    fn unnamed_devices_sort_after_named_ones() {
+        let (mut app, _sent) = app(None);
+        feed(&mut app, 1.0, "BLE,1,001122334455,-50,127,0,1,,");
+        feed(&mut app, 1.0, "BLE,1,aabbcc112233,-60,127,0,1,,Watch");
+        app.bluetooth_view.sort_by(crate::view::SortKey::Name);
+        let names: Vec<&str> = app
+            .arranged_bluetooth()
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(names, ["Watch", ""]);
+    }
+
+    #[test]
+    fn calibration_corrects_distances() {
+        let (mut app, _sent) = app(Some(("Home".into(), String::new())));
+        app.router_distance = Some(5.0);
+        for i in 0..30 {
+            let now = i as f64 * 0.5;
+            feed(&mut app, now, "AP,20c047aabbcc,11,-70,WPA2,Home");
+            feed(
+                &mut app,
+                now,
+                "WDEV,1,20c047aabbcc,-70,11,B,20c047aabbcc,1,100,50,1,1",
+            );
+        }
+        assert!((app.routers()[0].estimate.distance - 5.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn bluetooth_calibration_is_per_device_and_saved() {
+        let folder =
+            std::env::temp_dir().join(format!("espresense-calibration-{}", std::process::id()));
+        let (mut app, _sent) = app(None);
+        app.data_dir = folder.clone();
+        for i in 0..10 {
+            feed(&mut app, i as f64, "BLE,1,aabbcc112233,-80,127,0,1,,Band");
+            feed(&mut app, i as f64, "BLE,1,aabbcc112244,-80,127,0,1,004c,");
+        }
+        let before = app.devices["aabbcc112244"].estimate.distance;
+        app.calibrate_selected();
+        assert!(app.calibrated.is_empty());
+        app.switch_table();
+        app.bluetooth_view.selected = Some("aabbcc112233".into());
+        app.calibrate_selected();
+        assert!((app.devices["aabbcc112233"].estimate.distance - 0.9144).abs() < 0.01);
+        assert_eq!(app.devices["aabbcc112244"].estimate.distance, before);
+        assert_eq!(read_calibration(&folder), app.calibrated);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn inspecting_bluetooth_collects_services_and_names_the_device() {
+        let (mut app, sent) = app(None);
+        feed(&mut app, 1.0, "BLE,1,aabbcc112233,-60,127,1,1,004c,");
+        app.switch_table();
+        app.inspect();
+        assert_eq!(
+            sent.try_iter().last().unwrap(),
+            "INSPECT BLE aabbcc112233 1"
+        );
+        for line in [
+            "TRYING,aabbcc112233,1",
+            "SERVICE,aabbcc112233,1800",
+            "TRYING,aabbcc112233,2",
+            "LINKED,aabbcc112233,",
+            "SERVICE,aabbcc112233,180a",
+            "CHAR,aabbcc112233,2a24,2",
+            "SERVICE,ffffffffffff,1800",
+            "VALUE,aabbcc112233,2a24,6950686f6e6531352c32",
+            "DONE,aabbcc112233,ok",
+        ] {
+            feed(&mut app, 2.0, line);
+        }
+        let inspection = app.inspection.as_ref().unwrap();
+        assert!(!inspection.is_running);
+        assert_eq!(inspection.services.len(), 1);
+        assert_eq!(
+            inspection.services[0].characteristics,
+            [("2a24".to_string(), 2)]
+        );
+        assert_eq!(app.devices()[0].name, "iPhone15,2");
+    }
+
+    #[test]
+    fn other_networks_are_joined_before_inspection() {
+        let (mut app, sent) = app(Some(("Home".into(), "secret".into())));
+        feed(&mut app, 1.0, "EVENT,CONNECTED,192.168.1.9,Home");
+        feed(&mut app, 1.0, "AP,20c047aabbcc,11,-70,WPA2,Office");
+        app.inspect();
+        assert!(!app.inspection.as_ref().unwrap().is_running);
+        app.start_join();
+        app.password = Some("letmein".into());
+        app.finish_join();
+        assert_eq!(sent.try_iter().last().unwrap(), "WIFI\tOffice\tletmein");
+        feed(&mut app, 2.0, "EVENT,CONNECTED,10.0.0.9,Office");
+        app.inspect();
+        assert_eq!(
+            sent.try_iter().last().unwrap(),
+            "INSPECT WIFI 20c047aabbcc router"
+        );
+    }
+
+    #[test]
+    fn hidden_networks_can_be_named_and_joined() {
+        let (mut app, sent) = app(None);
+        feed(&mut app, 1.0, "AP,225544aabbcc,11,-80,WPA2,");
+        feed(
+            &mut app,
+            1.0,
+            "WDEV,1,649a63aabbcc,-90,11,C,225544aabbcc,4,1000,200,1,1",
+        );
+        feed(
+            &mut app,
+            2.0,
+            "WDEV,1,649a63aabbcc,-90,11,C,225544aabbcc,6,3000,0,1,1",
+        );
+        let ring = &app.wifi_devices["649a63aabbcc"];
+        assert_eq!((ring.traffic.sent, ring.traffic.received), (4000, 200));
+        assert_eq!(ring.traffic.per_second(2.0, 10.0), (1.0, 400.0, 20.0));
+        app.wifi_view.selected = Some("649a63aabbcc".into());
+        app.inspect();
+        app.start_join();
+        app.network_name = Some("Attic".into());
+        app.finish_network_name();
+        app.password = Some("letmein".into());
+        app.finish_join();
+        assert_eq!(sent.try_iter().last().unwrap(), "WIFI\tAttic\tletmein");
+        feed(&mut app, 3.0, "EVENT,CONNECTED,10.0.0.9,Attic");
+        feed(&mut app, 3.0, "AP,225544aabbcc,11,-80,WPA2,");
+        app.inspect();
+        assert_eq!(
+            sent.try_iter().last().unwrap(),
+            "INSPECT WIFI 649a63aabbcc device"
+        );
+    }
+
+    #[test]
+    fn wearables_on_the_body_are_not_placed_across_the_house() {
+        let (mut app, _sent) = app(None);
+        for (i, rssi) in [-71, -95, -73, -88, -71, -72, -94, -75]
+            .into_iter()
+            .enumerate()
+        {
+            feed(
+                &mut app,
+                i as f64,
+                &format!("BLE,1,daaabbccddee,{rssi},127,1,1,,WHOOP 0000000001"),
+            );
+        }
+        let device = app.devices()[0];
+        assert_eq!(device.kind(), "WHOOP");
+        assert!(device.estimate.distance / METERS_PER_FOOT < 4.0);
+    }
+}

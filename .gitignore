@@ -1,8 +1,5 @@
 .pio/
-.venv/
-__pycache__/
-*.pyc
+target/
 .DS_Store
 compile_commands.json
-data/*.csv
-data/room_data.js
+data/
