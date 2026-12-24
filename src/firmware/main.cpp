@@ -23,6 +23,7 @@ constexpr uint32_t WIFI_REPEAT_MS = 250;
 constexpr uint32_t INSPECT_TIMEOUT_MS = 100000;
 constexpr uint32_t RETRY_DELAY_MS = 500;
 constexpr uint8_t CONNECT_ATTEMPTS = 3;
+constexpr uint32_t CLOSE_TIMEOUT_MS = 5000;
 constexpr uint16_t PORTS[] = {22, 23, 53, 80, 139, 443, 445, 554, 631, 1883, 5000, 7000, 8008, 8009, 8080, 8443, 9100, 62078};
 constexpr uint8_t HOP_CHANNELS[] = {1, 6, 11};
 
@@ -126,6 +127,10 @@ static String password;
 static uint8_t channel = 1;
 static uint32_t connect_started_at = 0;
 static volatile bool connected = false;
+static volatile bool link_up = false;
+enum class NextStep { NONE, CONNECT, PASSIVE };
+static NextStep after_scan = NextStep::NONE;
+static bool scanning = false;
 static volatile uint8_t rate_hz = 100;
 
 extern "C" bool btInUse() {
@@ -278,6 +283,8 @@ struct GattRead {
 
 struct GattSession {
   volatile bool busy = false;
+  volatile bool closing = false;
+  uint32_t closing_at = 0;
   uint32_t started_at = 0;
   uint8_t mac[6] = {};
   esp_ble_addr_type_t addr_type = BLE_ADDR_TYPE_PUBLIC;
@@ -294,6 +301,13 @@ struct GattSession {
 };
 
 static GattSession gatt;
+static SemaphoreHandle_t gatt_mutex;
+
+class GattLock {
+ public:
+  GattLock() { xSemaphoreTakeRecursive(gatt_mutex, portMAX_DELAY); }
+  ~GattLock() { xSemaphoreGiveRecursive(gatt_mutex); }
+};
 static esp_gatt_if_t gatt_interface = ESP_GATT_IF_NONE;
 
 static bool parse_mac(const String& text, uint8_t* mac) {
@@ -324,15 +338,24 @@ static void report(const char* kind, const uint8_t* mac, const char* detail) {
   Serial.printf("%s,%s,%s\n", kind, text, detail);
 }
 
-static void finish_gatt(const char* result) {
-  if (!gatt.busy) return;
-  report("DONE", gatt.mac, result);
-  if (gatt.connected) esp_ble_gattc_close(gatt_interface, gatt.connection);
-  gatt.connected = false;
+static void release_gatt() {
+  gatt.connected = gatt.closing = false;
   gatt.retry_at = 0;
   gatt.busy = false;
   esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
   esp_ble_gap_start_scanning(0);
+}
+
+static void finish_gatt(const char* result) {
+  if (!gatt.busy || gatt.closing) return;
+  report("DONE", gatt.mac, result);
+  if (!gatt.connected) {
+    release_gatt();
+    return;
+  }
+  gatt.closing = true;
+  gatt.closing_at = millis();
+  esp_ble_gattc_close(gatt_interface, gatt.connection);
 }
 
 static void open_gatt() {
@@ -403,23 +426,37 @@ static void on_gatt_event(esp_gattc_cb_event_t event, esp_gatt_if_t interface, e
     gatt_interface = interface;
     return;
   }
-  if (!gatt.busy) {
-    if (event == ESP_GATTC_OPEN_EVT && param->open.status == ESP_GATT_OK) {
-      esp_ble_gattc_close(interface, param->open.conn_id);
-    }
-    return;
-  }
+  GattLock lock;
   if (event == ESP_GATTC_OPEN_EVT) {
-    if (param->open.status != ESP_GATT_OK) {
+    const bool opened = param->open.status == ESP_GATT_OK;
+    const bool expected = gatt.busy && !gatt.closing && !gatt.connected && memcmp(param->open.remote_bda, gatt.mac, 6) == 0;
+    if (!expected) {
+      if (opened) esp_ble_gattc_close(interface, param->open.conn_id);
+      return;
+    }
+    if (!opened) {
       retry_gatt();
       return;
     }
-    gatt.connected = true;
-    gatt.has_linked = true;
+    gatt.retry_at = 0;
+    gatt.connected = gatt.has_linked = true;
     gatt.connection = param->open.conn_id;
     report("LINKED", gatt.mac, "");
     esp_ble_gattc_search_service(interface, gatt.connection, nullptr);
-  } else if (event == ESP_GATTC_SEARCH_RES_EVT) {
+    return;
+  }
+  if (event == ESP_GATTC_DISCONNECT_EVT) {
+    if (!gatt.busy || memcmp(param->disconnect.remote_bda, gatt.mac, 6) != 0) return;
+    gatt.connected = false;
+    if (gatt.closing) {
+      release_gatt();
+    } else {
+      retry_gatt();
+    }
+    return;
+  }
+  if (!gatt.busy || gatt.closing || !gatt.connected) return;
+  if (event == ESP_GATTC_SEARCH_RES_EVT) {
     if (gatt.services < sizeof(gatt.service) / sizeof(gatt.service[0])) {
       const auto& found = param->search_res;
       gatt.service[gatt.services++] = {found.srvc_id.uuid, found.start_handle, found.end_handle};
@@ -441,22 +478,20 @@ static void on_gatt_event(esp_gattc_cb_event_t event, esp_gatt_if_t interface, e
     }
     gatt.next_read++;
     read_next();
-  } else if (event == ESP_GATTC_DISCONNECT_EVT) {
-    gatt.connected = false;
-    retry_gatt();
   }
 }
 
 static void inspect_bluetooth(const String& mac, int addr_type) {
   uint8_t address[6];
   if (!parse_mac(mac, address)) return;
+  GattLock lock;
   if (gatt.busy) {
     report("DONE", address, "busy with another device, try again shortly");
     return;
   }
   memcpy(gatt.mac, address, sizeof(gatt.mac));
   gatt.addr_type = static_cast<esp_ble_addr_type_t>(addr_type);
-  gatt.connected = gatt.has_linked = false;
+  gatt.connected = gatt.has_linked = gatt.closing = false;
   gatt.attempt = 0;
   gatt.retry_at = 0;
   gatt.started_at = millis();
@@ -465,15 +500,33 @@ static void inspect_bluetooth(const String& mac, int addr_type) {
   if (esp_ble_gap_stop_scanning() != ESP_OK) finish_gatt("could not pause scanning");
 }
 
+static void watch_gatt(uint32_t now) {
+  GattLock lock;
+  if (!gatt.busy) return;
+  if (gatt.closing) {
+    if (now - gatt.closing_at > CLOSE_TIMEOUT_MS && now >= gatt.closing_at) release_gatt();
+  } else if (now - gatt.started_at > INSPECT_TIMEOUT_MS && now >= gatt.started_at) {
+    esp_ble_gap_disconnect(gatt.mac);
+    finish_gatt("no answer. It may be too far away or already connected to a phone");
+  } else if (gatt.retry_at && static_cast<int32_t>(now - gatt.retry_at) >= 0) {
+    open_gatt();
+  }
+}
+
 struct HostSearch {
   volatile bool busy = false;
   uint8_t mac[6] = {};
-  bool use_gateway = false;
+  bool is_router = false;
   uint32_t first_host = 0;
   volatile uint32_t found_ip = 0;
 };
 
 static HostSearch host;
+
+static bool is_host(const uint8_t* mac) {
+  if (!host.is_router) return memcmp(mac, host.mac, 6) == 0;
+  return (mac[0] | 0x02) == (host.mac[0] | 0x02) && memcmp(mac + 1, host.mac + 1, 4) == 0;
+}
 
 static void arp_step(void* context) {
   const uint32_t offset = reinterpret_cast<uint32_t>(context);
@@ -481,7 +534,7 @@ static void arp_step(void* context) {
     ip4_addr_t* ip;
     netif* interface;
     eth_addr* mac;
-    if (etharp_get_entry(i, &ip, &interface, &mac) && memcmp(mac->addr, host.mac, 6) == 0) host.found_ip = ip->addr;
+    if (etharp_get_entry(i, &ip, &interface, &mac) && is_host(mac->addr)) host.found_ip = ip->addr;
   }
   for (uint32_t i = offset; i < offset + 6 && i < 255 && !host.found_ip && netif_default; i++) {
     ip4_addr_t ip;
@@ -713,15 +766,11 @@ static void describe_web_page() {
 }
 
 static void host_task(void*) {
-  if (host.use_gateway) {
-    host.found_ip = static_cast<uint32_t>(WiFi.gatewayIP());
-  } else {
-    host.first_host = lwip_ntohl(static_cast<uint32_t>(WiFi.localIP())) & 0xffffff00;
-    for (int pass = 0; pass < 3 && !host.found_ip; pass++) {
-      for (uint32_t offset = 1; offset < 255 && !host.found_ip; offset += 6) {
-        tcpip_callback(arp_step, reinterpret_cast<void*>(offset));
-        vTaskDelay(pdMS_TO_TICKS(80));
-      }
+  host.first_host = lwip_ntohl(static_cast<uint32_t>(WiFi.localIP())) & 0xffffff00;
+  for (int pass = 0; pass < 3 && !host.found_ip; pass++) {
+    for (uint32_t offset = 1; offset < 255 && !host.found_ip; offset += 6) {
+      tcpip_callback(arp_step, reinterpret_cast<void*>(offset));
+      vTaskDelay(pdMS_TO_TICKS(80));
     }
   }
   if (host.found_ip) {
@@ -738,7 +787,7 @@ static void host_task(void*) {
   vTaskDelete(nullptr);
 }
 
-static void inspect_wifi(const String& mac, bool use_gateway) {
+static void inspect_wifi(const String& mac, bool is_router) {
   uint8_t address[6];
   if (!parse_mac(mac, address)) return;
   if (host.busy || !connected) {
@@ -746,7 +795,7 @@ static void inspect_wifi(const String& mac, bool use_gateway) {
     return;
   }
   memcpy(host.mac, address, sizeof(host.mac));
-  host.use_gateway = use_gateway;
+  host.is_router = is_router;
   host.found_ip = 0;
   host.busy = true;
   if (xTaskCreatePinnedToCore(host_task, "host", 8192, nullptr, 1, nullptr, 1) != pdPASS) {
@@ -761,8 +810,9 @@ static void on_ble_event(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* p
   } else if (event == ESP_GAP_BLE_SCAN_RESULT_EVT) {
     if (param->scan_rst.search_evt == ESP_GAP_SEARCH_INQ_RES_EVT) on_advert(param->scan_rst);
     if (param->scan_rst.search_evt == ESP_GAP_SEARCH_INQ_CMPL_EVT && !gatt.busy) esp_ble_gap_start_scanning(0);
-  } else if (event == ESP_GAP_BLE_SCAN_STOP_COMPLETE_EVT && gatt.busy) {
-    open_gatt();
+  } else if (event == ESP_GAP_BLE_SCAN_STOP_COMPLETE_EVT) {
+    GattLock lock;
+    if (gatt.busy && !gatt.closing && gatt.attempt == 0) open_gatt();
   }
 }
 
@@ -812,53 +862,91 @@ static void stop_monitor() {
 }
 
 static void connect_wifi() {
+  if (scanning) {
+    after_scan = NextStep::CONNECT;
+    return;
+  }
   stop_monitor();
   connected = false;
   WiFi.disconnect(false);
   delay(100);
+  link_up = false;
   WiFi.begin(ssid.c_str(), password.c_str());
+  if (WiFi.status() == WL_CONNECTED && !link_up) esp_wifi_connect();
   connect_started_at = millis();
   Serial.printf("EVENT,CONNECTING,%s\n", ssid.c_str());
 }
 
 static void go_passive() {
-  stop_monitor();
   ssid = "";
   password = "";
   connected = false;
+  if (scanning) {
+    after_scan = NextStep::PASSIVE;
+    return;
+  }
+  stop_monitor();
   WiFi.disconnect(false);
   delay(100);
+  link_up = false;
   start_monitor();
   Serial.println("EVENT,PASSIVE");
 }
 
 static void scan_routers() {
+  if (scanning) return;
+  if (ssid.length() && !connected) {
+    Serial.println("ERROR,still joining Wi-Fi, try the scan again in a moment");
+    return;
+  }
   stop_monitor();
-  const int count = WiFi.scanNetworks(false, true);
-  Serial.printf("SCAN,%d\n", count);
+  scanning = WiFi.scanNetworks(true, true) == WIFI_SCAN_RUNNING;
+  if (scanning) return;
+  Serial.println("ERROR,the Wi-Fi scan could not start");
+  start_monitor();
+}
+
+static void collect_scan() {
+  if (!scanning) return;
+  const int count = WiFi.scanComplete();
+  if (count == WIFI_SCAN_RUNNING) return;
+  scanning = false;
+  if (count >= 0) {
+    Serial.printf("SCAN,%d\n", count);
+  } else {
+    Serial.println("ERROR,the Wi-Fi scan failed");
+  }
   for (int i = 0; i < count; i++) {
     String name = WiFi.SSID(i);
-    name.replace(",", " ");
+    name.replace("\n", " ");
+    name.replace("\r", " ");
     Serial.printf("AP,%s,%d,%d,%s,%s\n", WiFi.BSSIDstr(i).c_str(), WiFi.channel(i), WiFi.RSSI(i),
                   security_name(WiFi.encryptionType(i)), name.c_str());
   }
   WiFi.scanDelete();
-  start_monitor();
+  const NextStep next = after_scan;
+  after_scan = NextStep::NONE;
+  if (next == NextStep::CONNECT) {
+    connect_wifi();
+  } else if (next == NextStep::PASSIVE) {
+    go_passive();
+  } else {
+    start_monitor();
+  }
 }
 
 static void update_connection(uint32_t now) {
-  const bool is_connected = WiFi.status() == WL_CONNECTED;
-  if (is_connected && !connected && ssid.length()) {
+  if (scanning || !ssid.length()) return;
+  wifi_ap_record_t router;
+  if (link_up && !connected) {
+    if (esp_wifi_sta_get_ap_info(&router) != ESP_OK) return;
+    memcpy(router_mac, router.bssid, sizeof(router_mac));
+    channel = router.primary;
     connected = true;
-    channel = WiFi.channel();
-    memcpy(router_mac, WiFi.BSSID(), sizeof(router_mac));
     start_monitor();
     Serial.printf("EVENT,CONNECTED,%s,%s\n", WiFi.localIP().toString().c_str(), ssid.c_str());
-  } else if (!is_connected && connected) {
-    Serial.printf("EVENT,FAILED,%s\n", failure_name(WiFi.status()));
-    connect_wifi();
-  } else if (!connected && ssid.length() && now - connect_started_at > RECONNECT_MS) {
-    Serial.printf("EVENT,FAILED,%s\n", failure_name(WiFi.status()));
+  } else if (!link_up && (connected || (now - connect_started_at > RECONNECT_MS && now >= connect_started_at))) {
+    Serial.printf("EVENT,FAILED,%s\n", connected ? "connection lost" : failure_name(WiFi.status()));
     connect_wifi();
   }
 }
@@ -866,7 +954,7 @@ static void update_connection(uint32_t now) {
 static void hop_channel(uint32_t now) {
   static uint32_t hopped_at = 0;
   static size_t index = 0;
-  if (ssid.length() || now - hopped_at < HOP_MS) return;
+  if (scanning || ssid.length() || now - hopped_at < HOP_MS) return;
   hopped_at = now;
   index = (index + 1) % (sizeof(HOP_CHANNELS) / sizeof(HOP_CHANNELS[0]));
   channel = HOP_CHANNELS[index];
@@ -970,11 +1058,15 @@ void setup() {
   Serial.setRxBufferSize(1024);
   Serial.setTxBufferSize(4096);
   Serial.begin(SERIAL_BAUD);
+  gatt_mutex = xSemaphoreCreateRecursiveMutex();
   csi_queue = xQueueCreate(32, sizeof(CsiFrame));
   ble_queue = xQueueCreate(64, sizeof(BleAdvert));
   wifi_queue = xQueueCreate(64, sizeof(WifiFrame));
   WiFi.persistent(false);
   WiFi.setAutoReconnect(false);
+  WiFi.setMinSecurity(WIFI_AUTH_WPA_PSK);
+  WiFi.onEvent([](WiFiEvent_t) { link_up = true; }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
+  WiFi.onEvent([](WiFiEvent_t) { link_up = false; }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(true);
   start_ble();
@@ -990,10 +1082,7 @@ void loop() {
   hop_channel(now);
   send_live(now);
   send_queued();
-  if (gatt.busy && now - gatt.started_at > INSPECT_TIMEOUT_MS) {
-    esp_ble_gap_disconnect(gatt.mac);
-    finish_gatt("no answer. It may be too far away or already connected to a phone");
-  }
-  if (gatt.busy && gatt.retry_at && static_cast<int32_t>(now - gatt.retry_at) >= 0) open_gatt();
+  watch_gatt(now);
+  collect_scan();
   delay(2);
 }

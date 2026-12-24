@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -13,6 +14,7 @@ use crate::view::{Entry, View};
 
 pub const DEVICE_TIMEOUT: f64 = 60.0;
 const NAMED_DEVICE_TIMEOUT: f64 = 300.0;
+const BLUETOOTH_PAUSE_LIMIT: f64 = 110.0;
 const WIFI_TIMEOUT: f64 = 300.0;
 pub const TRAFFIC_HISTORY: f64 = 60.0;
 const BLUETOOTH_PATH_LOSS: f32 = 2.6;
@@ -266,7 +268,7 @@ pub struct Inspection {
     pub services: Vec<Service>,
     pub values: Vec<(String, Vec<u8>)>,
     pub details: Vec<(String, String)>,
-    pub scroll: u16,
+    pub scroll: Cell<u16>,
 }
 
 pub struct App {
@@ -274,6 +276,8 @@ pub struct App {
     calibrated: HashMap<String, f32>,
     router_distance: Option<f32>,
     router_offset: Option<f32>,
+    connecting: Option<(String, f64)>,
+    bluetooth_resumed: f64,
     wifi: Option<(String, String)>,
     data_dir: PathBuf,
     started: Instant,
@@ -318,6 +322,8 @@ impl App {
             calibrated: read_calibration(&data_dir),
             router_distance,
             router_offset: None,
+            connecting: None,
+            bluetooth_resumed: 0.0,
             wifi,
             data_dir,
             started: Instant::now(),
@@ -390,6 +396,7 @@ impl App {
     fn handle(&mut self, message: Message) {
         match message {
             Message::Boot => {
+                self.connecting = None;
                 if let Some(inspection) = self.inspection.as_mut().filter(|i| i.is_running) {
                     inspection.is_running = false;
                     inspection.status = "The ESP32 restarted. Press Enter to try again".into();
@@ -588,13 +595,19 @@ impl App {
 
     fn refresh(&mut self) {
         let now = self.now;
+        self.connecting
+            .take_if(|(_, started)| now - *started > BLUETOOTH_PAUSE_LIMIT);
+        if self.connecting.is_some() {
+            self.bluetooth_resumed = now;
+        }
+        let resumed = self.bluetooth_resumed;
         self.devices.retain(|_, device| {
             let timeout = if device.name.is_empty() {
                 DEVICE_TIMEOUT
             } else {
                 NAMED_DEVICE_TIMEOUT
             };
-            now - device.rssi.last_seen <= timeout
+            now - device.rssi.last_seen.max(resumed) <= timeout
         });
         self.wifi_devices
             .retain(|_, device| now - device.rssi.last_seen <= WIFI_TIMEOUT);
@@ -772,7 +785,8 @@ impl App {
         };
         match device.ssid.as_deref() {
             Some(ssid) if !ssid.is_empty() => ssid.into(),
-            _ if device.is_router => format!("(hidden) {}", maker()),
+            Some(_) if device.is_router => format!("(hidden) {}", maker()),
+            None if device.is_router => format!("(name unknown) {}", maker()),
             _ => match self
                 .wifi_devices
                 .get(&device.network)
@@ -862,7 +876,7 @@ impl App {
             services: Vec::new(),
             values: Vec::new(),
             details: Vec::new(),
-            scroll: 0,
+            scroll: Cell::new(0),
         };
         let command = match self.active {
             ActiveTable::Bluetooth => match self.devices.get(&mac) {
@@ -881,6 +895,9 @@ impl App {
                     ActiveTable::Bluetooth => "Connecting".into(),
                     ActiveTable::Wifi => "Looking for its address and services, up to 40s".into(),
                 };
+                if self.active == ActiveTable::Bluetooth && self.connecting.is_none() {
+                    self.connecting = Some((mac, self.now));
+                }
                 self.send(command);
             }
             Err(reason) => inspection.status = reason,
@@ -898,15 +915,15 @@ impl App {
         } else {
             self.wifi_devices.get(&device.network)
         };
-        let Some(ssid) = network
-            .and_then(|r| r.ssid.as_deref())
-            .filter(|ssid| !ssid.is_empty())
-        else {
+        let Some(ssid) = network.and_then(|router| router.ssid.as_deref()) else {
+            return Err("Its network name is not known yet. Press Esc, then s to scan".into());
+        };
+        if ssid.is_empty() {
             inspection.joinable = Some(String::new());
             return Err(
                 "It is on a hidden network. Press j and type the network name to see more".into(),
             );
-        };
+        }
         if self.link == "connected" && self.ssid() == Some(ssid) {
             return Ok(format!("INSPECT WIFI {mac} {}", device.kind()));
         }
@@ -962,6 +979,9 @@ impl App {
     }
 
     fn on_finding(&mut self, mac: String, finding: Finding) {
+        if matches!(finding, Finding::Done(_)) {
+            self.connecting.take_if(|(target, _)| *target == mac);
+        }
         if let (Finding::Value { uuid, bytes }, Some(device)) =
             (&finding, self.devices.get_mut(&mac))
         {
@@ -1329,6 +1349,45 @@ mod tests {
             sent.try_iter().last().unwrap(),
             "INSPECT WIFI 649a63aabbcc device"
         );
+    }
+
+    #[test]
+    fn devices_stay_listed_while_a_connection_pauses_scanning() {
+        let (mut app, _sent) = app(None);
+        feed(&mut app, 1.0, "BLE,1,aabbcc112233,-60,127,1,1,004c,");
+        app.switch_table();
+        app.inspect();
+        for second in 2..95 {
+            app.now = second as f64;
+            app.refresh();
+        }
+        assert_eq!(app.devices().len(), 1);
+        feed(&mut app, 95.0, "DONE,ffffffffffff,busy");
+        assert!(app.connecting.is_some());
+        feed(&mut app, 95.0, "DONE,aabbcc112233,no answer");
+        assert!(app.connecting.is_none());
+        app.refresh();
+        assert_eq!(app.devices().len(), 1);
+        app.now = 160.0;
+        app.refresh();
+        assert!(app.devices().is_empty());
+    }
+
+    #[test]
+    fn unscanned_routers_are_not_called_hidden() {
+        let (mut app, _sent) = app(None);
+        feed(
+            &mut app,
+            1.0,
+            "WDEV,1,20c047aabbcc,-70,11,B,20c047aabbcc,1,100,50,1,1",
+        );
+        assert!(app
+            .wifi_label(app.routers()[0])
+            .starts_with("(name unknown)"));
+        app.inspect();
+        assert!(app.inspection.as_ref().unwrap().joinable.is_none());
+        feed(&mut app, 1.0, "AP,20c047aabbcc,11,-70,WPA2,");
+        assert!(app.wifi_label(app.routers()[0]).starts_with("(hidden)"));
     }
 
     #[test]

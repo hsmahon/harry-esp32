@@ -142,8 +142,12 @@ fn on_inspection_key(app: &mut App, key: KeyCode) {
         KeyCode::Esc | KeyCode::Char('q') => app.inspection = None,
         KeyCode::Enter if !inspection.is_running => app.inspect(),
         KeyCode::Char('j') => app.start_join(),
-        KeyCode::Down => inspection.scroll = inspection.scroll.saturating_add(1),
-        KeyCode::Up => inspection.scroll = inspection.scroll.saturating_sub(1),
+        KeyCode::Down => inspection
+            .scroll
+            .set(inspection.scroll.get().saturating_add(1)),
+        KeyCode::Up => inspection
+            .scroll
+            .set(inspection.scroll.get().saturating_sub(1)),
         _ => {}
     }
 }

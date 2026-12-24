@@ -155,7 +155,7 @@ pub fn parse(line: &str) -> Option<Message> {
             channel: next(&mut fields)?,
             rssi: next(&mut fields)?,
             security: fields.next()?.into(),
-            ssid: fields.next()?.into(),
+            ssid: rest.splitn(5, ',').nth(4)?.into(),
         })),
         "TRYING" | "LINKED" | "SERVICE" | "CHAR" | "VALUE" | "HOST" | "PORT" | "INFO" | "DONE" => {
             let mac = mac(fields.next()?)?;
@@ -295,12 +295,13 @@ mod tests {
             ),
             (None, "004c", "Phone")
         );
-        let Some(Message::Router(router)) = parse("AP,20:C0:47:AA:BB:CC,11,-72,WPA2,Home") else {
+        let Some(Message::Router(router)) = parse("AP,20:C0:47:AA:BB:CC,11,-72,WPA2,Bob, Home ")
+        else {
             panic!()
         };
         assert_eq!(
             (router.bssid.as_str(), router.ssid.as_str()),
-            ("20c047aabbcc", "Home")
+            ("20c047aabbcc", "Bob, Home ")
         );
     }
 

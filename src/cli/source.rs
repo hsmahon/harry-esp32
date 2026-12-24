@@ -34,7 +34,9 @@ pub fn serial(port: &str) -> io::Result<Source> {
             match reader.read_until(b'\n', &mut buffer) {
                 Ok(0) => {}
                 Ok(_) => {
-                    let line = String::from_utf8_lossy(&buffer).trim_end().to_string();
+                    let line = String::from_utf8_lossy(&buffer)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_string();
                     buffer.clear();
                     if line_tx.send(line).is_err() {
                         break;
@@ -55,9 +57,41 @@ pub fn serial(port: &str) -> io::Result<Source> {
     })
 }
 
+fn mock_reply(command: &str) -> Vec<String> {
+    let mut words = command.split([' ', '\t']);
+    match (words.next(), words.next(), words.next()) {
+        (Some("INSPECT"), Some("BLE"), Some(mac)) => [
+            ("TRYING", "1"),
+            ("LINKED", ""),
+            ("SERVICE", "180a"),
+            ("CHAR", "2a24,2"),
+            ("SERVICE", "180f"),
+            ("CHAR", "2a19,18"),
+            ("VALUE", "2a24,4d6f636b2031"),
+            ("VALUE", "2a19,57"),
+            ("DONE", "ok"),
+        ]
+        .map(|(kind, detail)| format!("{kind},{mac},{detail}"))
+        .to_vec(),
+        (Some("INSPECT"), Some("WIFI"), Some(mac)) => [
+            ("HOST", "192.168.1.20"),
+            ("INFO", "Called,Mock device"),
+            ("PORT", "80"),
+            ("DONE", "ok"),
+        ]
+        .map(|(kind, detail)| format!("{kind},{mac},{detail}"))
+        .to_vec(),
+        (Some("WIFI"), ..) => {
+            let ssid = command.split('\t').nth(1).unwrap_or_default();
+            vec![format!("EVENT,CONNECTED,192.168.1.42,{ssid}")]
+        }
+        _ => Vec::new(),
+    }
+}
+
 pub fn mock() -> Source {
     let (line_tx, lines) = channel();
-    let (commands, _) = channel();
+    let (commands, command_rx) = channel::<String>();
     thread::spawn(move || {
         let mut rng = rand::thread_rng();
         let setup = [
@@ -71,6 +105,12 @@ pub fn mock() -> Source {
             let _ = line_tx.send(line.into());
         }
         for step in 0u32.. {
+            for reply in command_rx
+                .try_iter()
+                .flat_map(|command| mock_reply(&command))
+            {
+                let _ = line_tx.send(reply);
+            }
             let ms = step * 20;
             let moving = ms % 20_000 > 12_000;
             let wobble = if moving {

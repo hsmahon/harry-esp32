@@ -920,7 +920,8 @@ fn draw_inspection(frame: &mut Frame, app: &App, inspection: &Inspection) {
                     .find(|d| d.mac == device.network);
                 let network_name = match network.and_then(|router| router.ssid.as_deref()) {
                     Some(ssid) if !ssid.is_empty() => ssid.into(),
-                    _ => format!("hidden ({})", device.network),
+                    Some(_) => format!("hidden ({})", device.network),
+                    None => format!("name unknown ({})", device.network),
                 };
                 let security = network.map_or("?", |router| router.security.as_str());
                 let (frames, sent, received) = device.traffic.per_second(app.now, 10.0);
@@ -1115,10 +1116,11 @@ fn draw_inspection(frame: &mut Frame, app: &App, inspection: &Inspection) {
         .border_style(Style::new().yellow())
         .title_bottom(Line::from(keys).centered());
     let bottom = (lines.len() as u16).saturating_sub(height.saturating_sub(2));
+    inspection.scroll.set(inspection.scroll.get().min(bottom));
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(lines)
-            .scroll((inspection.scroll.min(bottom), 0))
+            .scroll((inspection.scroll.get(), 0))
             .block(block),
         area,
     );
@@ -1235,6 +1237,11 @@ mod tests {
         }
         app.switch_table();
         app.inspect();
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(50));
+            app.update();
+        }
+        assert_eq!(app.inspection.as_ref().unwrap().status, "Finished");
         let inspection = app.inspection.as_mut().unwrap();
         inspection.values.push(("2a19".into(), vec![87]));
         inspection.services.push(crate::app::Service {
