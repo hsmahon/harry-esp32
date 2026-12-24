@@ -1,8 +1,11 @@
 use std::collections::VecDeque;
 
-use crate::protocol::{active_subcarriers, Csi, Live};
+use crate::protocol::{active_subcarriers, Csi, Live, SUBCARRIERS};
 
 const HISTORY: usize = 12;
+const MOTION_WINDOW_MS: u32 = 2000;
+const MOTION_BIN_MS: u32 = 200;
+const USUAL_SECONDS: usize = 300;
 
 pub fn mean(values: &[f32]) -> f32 {
     if values.is_empty() {
@@ -190,33 +193,97 @@ pub fn distance(level: f32, level_at_1m: f32, path_loss: f32) -> f32 {
     10f32.powf((level_at_1m - level) / (10.0 * path_loss))
 }
 
-pub fn csi_change(frames: &[&Csi]) -> u8 {
-    if frames.len() < 4 {
-        return 0;
+type Shape = [f32; SUBCARRIERS];
+
+#[derive(Default)]
+pub struct MotionSensor {
+    frames: VecDeque<(u32, Shape)>,
+    usual: VecDeque<f32>,
+    sampled_at: f64,
+    pub times_usual: f32,
+}
+
+impl MotionSensor {
+    pub fn push(&mut self, csi: &Csi) {
+        let is_out_of_order =
+            |(ms, _): &(u32, Shape)| csi.ms < *ms || csi.ms - ms > MOTION_WINDOW_MS;
+        while self.frames.front().is_some_and(is_out_of_order) {
+            self.frames.pop_front();
+        }
+        let average = mean(
+            &measured_subcarriers()
+                .map(|k| csi.amplitudes[k])
+                .collect::<Vec<_>>(),
+        );
+        let shape = csi.amplitudes.map(|amplitude| amplitude / average.max(1.0));
+        self.frames.push_back((csi.ms, shape));
     }
-    let shapes: Vec<Vec<f32>> = frames
-        .iter()
-        .map(|frame| {
-            let active: Vec<f32> = active_subcarriers().map(|k| frame.amplitudes[k]).collect();
-            let average = mean(&active).max(1.0);
-            active.iter().map(|v| v / average).collect()
-        })
-        .collect();
-    let steps: Vec<f32> = shapes
-        .windows(2)
-        .map(|pair| {
-            let squares: Vec<f32> = pair[0]
+
+    pub fn score(&mut self, now: f64, sensitivity: u8) -> u8 {
+        let Some(change) = self.change_over_noise() else {
+            self.times_usual = 0.0;
+            return 0;
+        };
+        let level = change.max(1.0).log2();
+        if now - self.sampled_at >= 1.0 {
+            self.sampled_at = now;
+            if self.usual.len() == USUAL_SECONDS {
+                self.usual.pop_front();
+            }
+            self.usual.push_back(level);
+        }
+        let above_usual = level - self.usual_level();
+        self.times_usual = above_usual.exp2();
+        score(2.0 * sensitivity as f32 * above_usual)
+    }
+
+    fn usual_level(&self) -> f32 {
+        if self.usual.len() < 15 {
+            return 2.6;
+        }
+        let mut sorted: Vec<f32> = self.usual.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        sorted[sorted.len() / 4].clamp(1.0, 3.5)
+    }
+
+    fn change_over_noise(&self) -> Option<f32> {
+        let newest = self.frames.back()?.0;
+        let mut bins: Vec<Vec<&Shape>> =
+            vec![Vec::new(); (MOTION_WINDOW_MS / MOTION_BIN_MS) as usize];
+        for (ms, shape) in &self.frames {
+            if let Some(bin) = bins.get_mut(((newest - ms) / MOTION_BIN_MS) as usize) {
+                bin.push(shape);
+            }
+        }
+        bins.retain(|bin| bin.len() >= 2);
+        if bins.len() < 5 {
+            return None;
+        }
+        let (mut change, mut noise) = (0.0, 0.0);
+        for k in measured_subcarriers() {
+            let averages: Vec<f32> = bins
                 .iter()
-                .zip(&pair[1])
-                .map(|(a, b)| (a - b).powi(2))
+                .map(|bin| mean(&bin.iter().map(|shape| shape[k]).collect::<Vec<_>>()))
                 .collect();
-            mean(&squares).sqrt()
-        })
-        .collect();
-    let variances: Vec<f32> = (0..shapes[0].len())
-        .map(|k| deviation(&shapes.iter().map(|shape| shape[k]).collect::<Vec<_>>()).powi(2))
-        .collect();
-    score(240.0 * mean(&steps) + 50.0 * mean(&variances).sqrt())
+            change += deviation(&averages).powi(2);
+            let jitter: Vec<f32> = bins
+                .iter()
+                .map(|bin| {
+                    let steps: Vec<f32> = bin
+                        .windows(2)
+                        .map(|pair| (pair[1][k] - pair[0][k]).powi(2))
+                        .collect();
+                    mean(&steps) / 2.0 / bin.len() as f32
+                })
+                .collect();
+            noise += mean(&jitter);
+        }
+        Some(change / noise.max(1e-6))
+    }
+}
+
+fn measured_subcarriers() -> impl Iterator<Item = usize> {
+    active_subcarriers().filter(|&k| k > 1)
 }
 
 pub fn traffic_change(recent: &[&Live], baseline: &[&Live]) -> u8 {
@@ -245,7 +312,6 @@ pub fn traffic_change(recent: &[&Live], baseline: &[&Live]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::SUBCARRIERS;
 
     fn close(actual: f32, expected: f32) {
         assert!((actual - expected).abs() < 0.001, "{actual} vs {expected}");
@@ -293,22 +359,44 @@ mod tests {
         close(distance(-72.0, -38.0, 3.0), 13.593_564);
     }
 
-    #[test]
-    fn csi_change_ignores_overall_gain_but_sees_shape() {
-        let frame = |gain: f32, tilt: f32| Csi {
+    fn frame(ms: u32, gain: f32, tilt: f32) -> Csi {
+        let noise = |k: usize| ((ms as usize * 7919 + k * 104_729) % 100) as f32 / 50.0 - 1.0;
+        Csi {
+            ms,
             channel: 1,
             rssi: -60,
             noise_floor: -95,
-            amplitudes: std::array::from_fn(|k| {
-                gain * (20.0 + tilt * k as f32 / SUBCARRIERS as f32)
-            }),
+            amplitudes: std::array::from_fn(|k| gain * (20.0 + tilt * k as f32 / 64.0) + noise(k)),
             phases: [0.0; SUBCARRIERS],
-        };
-        let steady: Vec<Csi> = (0..10).map(|i| frame(1.0 + i as f32 * 0.1, 5.0)).collect();
-        let moving: Vec<Csi> = (0..10)
-            .map(|i| frame(1.0, if i % 2 == 0 { 0.0 } else { 20.0 }))
-            .collect();
-        assert_eq!(csi_change(&steady.iter().collect::<Vec<_>>()), 0);
-        assert!(csi_change(&moving.iter().collect::<Vec<_>>()) > 25);
+        }
+    }
+
+    fn run(sensor: &mut MotionSensor, from: u32, to: u32, tilt: impl Fn(f32) -> f32) -> u8 {
+        let mut latest = 0;
+        for ms in (from * 1000..to * 1000).step_by(20) {
+            let seconds = ms as f32 / 1000.0;
+            sensor.push(&frame(ms, 1.0 + (seconds / 9.0).sin() * 0.2, tilt(seconds)));
+            latest = sensor.score(seconds as f64, 5);
+        }
+        latest
+    }
+
+    #[test]
+    fn motion_sensor_ignores_noise_and_gain_but_sees_small_slow_changes() {
+        let mut sensor = MotionSensor::default();
+        assert_eq!(run(&mut sensor, 0, 30, |_| 0.0), 0);
+        let small = run(&mut sensor, 30, 35, |s| 3.0 * (s * 4.0).sin());
+        assert!(small >= 15, "{small}");
+        let large = run(&mut sensor, 35, 40, |s| 15.0 * (s * 4.0).sin());
+        assert!(large > small, "{large} vs {small}");
+        assert_eq!(run(&mut sensor, 40, 45, |_| 0.0), 0);
+    }
+
+    #[test]
+    fn motion_sensor_recovers_after_the_board_restarts() {
+        let mut sensor = MotionSensor::default();
+        run(&mut sensor, 100, 110, |_| 0.0);
+        run(&mut sensor, 0, 3, |_| 0.0);
+        assert!(sensor.frames.iter().all(|(ms, _)| *ms < 3000));
     }
 }

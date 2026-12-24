@@ -2,8 +2,8 @@ use ratatui::{prelude::*, widgets::*};
 use std::collections::HashMap;
 
 use crate::app::{
-    ActiveTable, App, Inspection, Status, Zone, BLUETOOTH_WEIGHT, CSI_WEIGHT, DEVICE_TIMEOUT,
-    METERS_PER_FOOT, MOTION_THRESHOLD, PRESENCE_HOLD, ROOM_FEET, TRAFFIC_HISTORY,
+    ActiveTable, App, Inspection, Status, Zone, DEVICE_TIMEOUT, METERS_PER_FOOT, MOTION_THRESHOLD,
+    PRESENCE_HOLD, ROOM_FEET, SMALL_THRESHOLD, TRAFFIC_HISTORY,
 };
 use crate::protocol::{active_subcarriers, is_guard, SUBCARRIERS};
 use crate::services;
@@ -207,6 +207,10 @@ fn draw_banner(frame: &mut Frame, area: Rect, app: &App) {
             "MOTION DETECTED".red().bold(),
             format!("Something is moving: the score is {MOTION_THRESHOLD} or higher"),
         ),
+        Status::Small => (
+            "SMALL MOVEMENT".yellow().bold(),
+            "Something small is moving, such as someone shifting or using their hands".into(),
+        ),
         Status::Present => (
             "PRESENT (STILL)".green().bold(),
             format!(
@@ -227,11 +231,8 @@ fn draw_banner(frame: &mut Frame, area: Rect, app: &App) {
     };
     let inputs = if presence.has_csi {
         format!(
-            "Score = {:.0}% Wi-Fi CSI ({}) + {:.0}% Bluetooth ({}), smoothed",
-            CSI_WEIGHT * 100.0,
-            presence.csi,
-            BLUETOOTH_WEIGHT * 100.0,
-            presence.bluetooth
+            "Wi-Fi pattern is changing {:.1}x its usual amount · CSI {} · Bluetooth {} · sensitivity {} of 10",
+            app.sensor.times_usual, presence.csi, presence.bluetooth, app.sensitivity
         )
     } else {
         format!(
@@ -252,7 +253,7 @@ fn draw_banner(frame: &mut Frame, area: Rect, app: &App) {
         app.now
     );
     let scale = format!(
-        "0 = steady signals · {MOTION_THRESHOLD}+ = motion · 100 = maximum change · not a % chance"
+        "under {SMALL_THRESHOLD} = still · {SMALL_THRESHOLD}+ = small movement · {MOTION_THRESHOLD}+ = moving · not a % chance"
     );
     let lines = vec![
         Line::from(status),
@@ -272,15 +273,18 @@ fn draw_banner(frame: &mut Frame, area: Rect, app: &App) {
 
 fn threshold_gauge(score: u8, width: usize) -> Vec<Span<'static>> {
     let threshold = MOTION_THRESHOLD as usize * width / 100;
+    let small = SMALL_THRESHOLD as usize * width / 100;
     let mut spans = vec!["0 ".dim()];
     let filled = (score as f32 / 100.0 * width as f32).round() as usize;
     let color = if score >= MOTION_THRESHOLD {
         Color::Red
+    } else if score >= SMALL_THRESHOLD {
+        Color::Yellow
     } else {
         Color::Green
     };
     for cell in 0..width {
-        if cell == threshold {
+        if cell == threshold || cell == small {
             spans.push("┃".yellow());
         }
         spans.push(if cell < filled {
@@ -1132,7 +1136,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App, show_radar: bool) {
     } else {
         " · make the window taller to see the radar"
     };
-    let keys = "Tab table · 1-4 sort · f filter · ↑↓ select · Enter inspect · s scan · c calibrate · +/- rate · q quit";
+    let keys = "Tab list · 1-4 sort · f filter · ↑↓ select · Enter inspect · s scan · c calibrate · [ ] sensitivity · +/- rate · q quit";
     let lines = vec![
         Line::from(vec![app.notice.as_str().cyan(), hint.dim()]),
         Line::from(keys.dim()),

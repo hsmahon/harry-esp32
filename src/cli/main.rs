@@ -14,7 +14,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use app::{App, METERS_PER_FOOT};
+use app::{App, DEFAULT_SENSITIVITY, METERS_PER_FOOT};
 use view::SortKey;
 
 #[derive(Parser)]
@@ -41,6 +41,8 @@ struct Args {
     data_dir: PathBuf,
     #[arg(long, value_parser = feet, requires = "ssid", help = "Real distance to your router, such as 20 or 19ft8in")]
     router_distance: Option<f32>,
+    #[arg(long, default_value_t = DEFAULT_SENSITIVITY, value_parser = clap::value_parser!(u8).range(1..=10), help = "Motion sensitivity from 1 to 10")]
+    sensitivity: u8,
     #[arg(long, help = "Use simulated data instead of an ESP32")]
     mock: bool,
 }
@@ -85,6 +87,7 @@ fn main() -> io::Result<()> {
     };
     let router_distance = args.router_distance.map(|feet| feet * METERS_PER_FOOT);
     let mut app = App::new(source, wifi, args.data_dir, router_distance);
+    app.sensitivity = args.sensitivity;
 
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &mut app);
@@ -165,6 +168,8 @@ fn on_key(app: &mut App, key: KeyCode) {
         KeyCode::Up => app.select(-1),
         KeyCode::Char('s') => app.scan(),
         KeyCode::Char('c') => app.calibrate_selected(),
+        KeyCode::Char(']') => app.change_sensitivity(1),
+        KeyCode::Char('[') => app.change_sensitivity(-1),
         KeyCode::Char('+' | '=') => app.change_rate(5),
         KeyCode::Char('-') => app.change_rate(-5),
         _ => {}
