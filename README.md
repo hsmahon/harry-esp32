@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://app.devin.ai/wiki/hsmahon/harry-esp32"><b>Read the Devin Wiki</b></a> for a guided tour of how it works
+  <a href="https://deepwiki.com/hsmahon/harry-esp32"><b>Read the Devin Wiki</b></a> for a guided tour of how it works
 </p>
 
 <p align="center">
