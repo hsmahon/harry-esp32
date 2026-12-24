@@ -628,10 +628,11 @@ impl App {
         }
         self.motion_updated = now;
         let is_receiving = self.csi.back().is_some_and(|(time, _)| now - time <= 1.2);
-        let reading = self
-            .sensor
-            .score(now, self.sensitivity)
-            .filter(|_| is_receiving);
+        let reading = if is_receiving {
+            self.sensor.score(now, self.sensitivity)
+        } else {
+            None
+        };
         let has_csi = reading.is_some();
         let csi = reading.unwrap_or(0);
         let traffic = signal::traffic_change(&self.same_channel(1.0), &self.same_channel(6.0));
@@ -644,6 +645,9 @@ impl App {
         } else {
             blend.min(SMALL_THRESHOLD as f32 - 1.0)
         };
+        if has_csi && !self.presence.has_csi && target < SMALL_THRESHOLD as f32 {
+            self.smoothed_motion = self.smoothed_motion.min(target);
+        }
         let speed = if target > self.smoothed_motion {
             0.7
         } else {
@@ -1201,6 +1205,38 @@ mod tests {
             app.refresh();
             assert!(!app.presence.has_csi);
         }
+    }
+
+    #[test]
+    fn csi_gaps_do_not_change_the_usual_level_or_leave_movement_behind() {
+        let (mut app, _sent) = app(None);
+        let mut feed_csi = |app: &mut App, from: u32, to: u32, swing: f32| {
+            for i in from * 25..to * 25 {
+                let seconds = i as f64 / 25.0;
+                let tilted = 32 + (swing * (seconds * 4.0).sin() as f32) as i32;
+                let iq = format!("01{tilted:02x}").repeat(32) + &"0120".repeat(32);
+                feed(app, seconds, &format!("CSI,{},11,-60,-95,0,{iq}", i * 40));
+                app.refresh();
+            }
+        };
+        feed_csi(&mut app, 1, 21, 0.0);
+        feed_csi(&mut app, 21, 24, 20.0);
+        let before = app.presence.csi;
+        for second in 25..200 {
+            app.now = second as f64;
+            app.refresh();
+            assert!(!app.presence.has_csi);
+        }
+        app.smoothed_motion = 20.0;
+        app.last_motion = None;
+        feed_csi(&mut app, 200, 205, 0.0);
+        assert_eq!(app.last_motion, None);
+        feed_csi(&mut app, 205, 208, 20.0);
+        assert!(
+            app.presence.csi + 5 >= before,
+            "{} vs {before}",
+            app.presence.csi
+        );
     }
 
     #[test]
