@@ -97,9 +97,14 @@ impl Device {
     }
 
     fn calibration_key(&self) -> &str {
-        [&self.name, &self.vendor_id]
-            .into_iter()
-            .find(|key| !key.is_empty())
+        self.enrolled_as
+            .as_deref()
+            .or_else(|| {
+                [&self.name, &self.vendor_id]
+                    .into_iter()
+                    .map(String::as_str)
+                    .find(|key| !key.is_empty())
+            })
             .unwrap_or(&self.mac)
     }
 
@@ -1460,6 +1465,41 @@ mod tests {
         assert_eq!(app.devices["aabbcc112244"].estimate.distance, before);
         assert_eq!(read_calibration(&folder), app.calibrated);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn enrolled_bluetooth_calibration_survives_inspection_name_change() {
+        let folder = std::env::temp_dir().join(format!(
+            "espresense-enrolled-calibration-{}",
+            std::process::id()
+        ));
+        let (mut app, _sent) = app(None);
+        app.data_dir = folder.clone();
+        let irk = [0x56; 16];
+        app.enroll(EnrolledDevice {
+            name: "My sensor".into(),
+            irk,
+        });
+        let mac = crate::irk::generate_rpa(&irk, [0, 1, 2]);
+        let advert = format!("BLE,1,{mac},-80,127,1,1,,");
+        for i in 0..BLUETOOTH_CALIBRATION_SAMPLES {
+            feed(&mut app, i as f64, &advert);
+        }
+        app.switch_table();
+        app.bluetooth_view.selected = Some(mac.clone());
+        app.calibrate().unwrap();
+        let saved = read_calibration(&folder);
+        std::fs::remove_dir_all(folder).unwrap();
+        assert_eq!(saved, app.calibrated);
+        assert!(saved.contains_key("My sensor"));
+
+        app.inspect();
+        feed(&mut app, 20.0, &format!("VALUE,{mac},2a24,53656e736f72"));
+        feed(&mut app, 21.0, &advert);
+        let device = &app.devices[&mac];
+        assert_eq!(device.name, "Sensor");
+        assert!(device.is_calibrated);
+        assert!((device.estimate.distance - CALIBRATION_FEET * METERS_PER_FOOT).abs() < 0.01);
     }
 
     #[test]
