@@ -137,6 +137,10 @@ extern "C" bool btInUse() {
   return true;
 }
 
+static bool has_elapsed(uint32_t now, uint32_t since, uint32_t limit) {
+  return static_cast<int32_t>(now - since) > static_cast<int32_t>(limit);
+}
+
 static void to_hex(const uint8_t* data, size_t length, char* out) {
   constexpr char digits[] = "0123456789abcdef";
   for (size_t i = 0; i < length; i++) {
@@ -486,6 +490,7 @@ static void inspect_bluetooth(const String& mac, int addr_type) {
   if (!parse_mac(mac, address)) return;
   GattLock lock;
   if (gatt.busy) {
+    if (!gatt.closing && memcmp(address, gatt.mac, 6) == 0) return;
     report("DONE", address, "busy with another device, try again shortly");
     return;
   }
@@ -504,8 +509,8 @@ static void watch_gatt(uint32_t now) {
   GattLock lock;
   if (!gatt.busy) return;
   if (gatt.closing) {
-    if (now - gatt.closing_at > CLOSE_TIMEOUT_MS && now >= gatt.closing_at) release_gatt();
-  } else if (now - gatt.started_at > INSPECT_TIMEOUT_MS && now >= gatt.started_at) {
+    if (has_elapsed(now, gatt.closing_at, CLOSE_TIMEOUT_MS)) release_gatt();
+  } else if (has_elapsed(now, gatt.started_at, INSPECT_TIMEOUT_MS)) {
     esp_ble_gap_disconnect(gatt.mac);
     finish_gatt("no answer. It may be too far away or already connected to a phone");
   } else if (gatt.retry_at && static_cast<int32_t>(now - gatt.retry_at) >= 0) {
@@ -773,6 +778,10 @@ static void host_task(void*) {
       vTaskDelay(pdMS_TO_TICKS(80));
     }
   }
+  if (!host.found_ip && host.is_router && memcmp(host.mac, router_mac, 6) == 0) {
+    host.found_ip = static_cast<uint32_t>(WiFi.gatewayIP());
+    report_detail("Note", "Showing the network's main router, which may be a separate box");
+  }
   if (host.found_ip) {
     report("HOST", host.mac, IPAddress(host.found_ip).toString().c_str());
     find_names();
@@ -895,15 +904,11 @@ static void go_passive() {
 
 static void scan_routers() {
   if (scanning) return;
-  if (ssid.length() && !connected) {
-    Serial.println("ERROR,still joining Wi-Fi, try the scan again in a moment");
-    return;
-  }
   stop_monitor();
   scanning = WiFi.scanNetworks(true, true) == WIFI_SCAN_RUNNING;
   if (scanning) return;
-  Serial.println("ERROR,the Wi-Fi scan could not start");
-  start_monitor();
+  Serial.println("ERROR,the Wi-Fi scan could not start, try again in a moment");
+  if (connected || !ssid.length()) start_monitor();
 }
 
 static void collect_scan() {
@@ -914,6 +919,7 @@ static void collect_scan() {
   if (count >= 0) {
     Serial.printf("SCAN,%d\n", count);
   } else {
+    esp_wifi_scan_stop();
     Serial.println("ERROR,the Wi-Fi scan failed");
   }
   for (int i = 0; i < count; i++) {
@@ -945,7 +951,7 @@ static void update_connection(uint32_t now) {
     connected = true;
     start_monitor();
     Serial.printf("EVENT,CONNECTED,%s,%s\n", WiFi.localIP().toString().c_str(), ssid.c_str());
-  } else if (!link_up && (connected || (now - connect_started_at > RECONNECT_MS && now >= connect_started_at))) {
+  } else if (!link_up && (connected || has_elapsed(now, connect_started_at, RECONNECT_MS))) {
     Serial.printf("EVENT,FAILED,%s\n", connected ? "connection lost" : failure_name(WiFi.status()));
     connect_wifi();
   }
@@ -1067,6 +1073,7 @@ void setup() {
   WiFi.setMinSecurity(WIFI_AUTH_WPA_PSK);
   WiFi.onEvent([](WiFiEvent_t) { link_up = true; }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
   WiFi.onEvent([](WiFiEvent_t) { link_up = false; }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.onEvent([](WiFiEvent_t) { link_up = false; }, ARDUINO_EVENT_WIFI_STA_LOST_IP);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(true);
   start_ble();
