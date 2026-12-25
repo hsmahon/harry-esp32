@@ -32,6 +32,12 @@ pub struct Queue {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Workload {
+    pub core_percent: [u32; 2],
+    pub rate_hz: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Health {
     pub uptime_ms: u32,
     pub temperature: f32,
@@ -48,6 +54,7 @@ pub struct Health {
     pub csi: Queue,
     pub bluetooth: Queue,
     pub wifi: Queue,
+    pub workload: Option<Workload>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -314,6 +321,13 @@ fn parse_health(fields: &mut Split<char>) -> Option<Health> {
         csi: queue(fields)?,
         bluetooth: queue(fields)?,
         wifi: queue(fields)?,
+        workload: match fields.next() {
+            Some(first) => Some(Workload {
+                core_percent: [first.parse().ok()?, next(fields)?],
+                rate_hz: next(fields)?,
+            }),
+            None => None,
+        },
     })
 }
 
@@ -415,6 +429,16 @@ mod tests {
         assert_eq!((health.csi_gap_us, health.csi_jitter_us), (10010.0, 850.0));
         let dropped = [&health.csi, &health.bluetooth, &health.wifi].map(|q| q.dropped);
         assert_eq!(dropped, [1, 0, 7]);
+        assert_eq!(health.workload, None);
+        let Some(Message::Health(health)) = parse(&format!("{line},35,12,150")) else {
+            panic!()
+        };
+        let workload = Workload {
+            core_percent: [35, 12],
+            rate_hz: 150,
+        };
+        assert_eq!(health.workload, Some(workload));
+        assert_eq!(parse(&format!("{line},35,12,150,1")), None);
     }
 
     #[test]

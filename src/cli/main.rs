@@ -168,8 +168,8 @@ fn on_key(app: &mut App, key: KeyCode) {
         KeyCode::Char('s') => app.scan(),
         KeyCode::Char(']') => app.change_sensitivity(1),
         KeyCode::Char('[') => app.change_sensitivity(-1),
-        KeyCode::Char('+' | '=') => app.change_rate(5),
-        KeyCode::Char('-') => app.change_rate(-5),
+        KeyCode::Char('+' | '=') => app.change_rate(10),
+        KeyCode::Char('-') => app.change_rate(-10),
         KeyCode::Esc => app.show_signals = false,
         _ if app.show_signals => {}
         KeyCode::Enter => app.inspect(),

@@ -5,7 +5,7 @@ use crate::app::{
     ActiveTable, App, Inspection, Status, Zone, DEVICE_TIMEOUT, METERS_PER_FOOT, MOTION_THRESHOLD,
     PRESENCE_HOLD, ROOM_FEET, SMALL_THRESHOLD, TEMPERATURE_CHECKS, TRAFFIC_HISTORY,
 };
-use crate::protocol::{active_subcarriers, is_guard, Health, Queue, SUBCARRIERS};
+use crate::protocol::{active_subcarriers, is_guard, Health, Queue, Workload, SUBCARRIERS};
 use crate::services;
 use crate::signal::{mean, median, Estimate, Rssi, WATERFALL_STEP};
 use crate::source::BAUD;
@@ -22,12 +22,13 @@ const ROOMY_WIDTH_BESIDE_SIDE: u16 = 89;
 
 const WATERFALL_LABEL: u16 = 6;
 const HEALTH_WIDTH: u16 = 54;
-const HEALTH_HEIGHT: u16 = 19;
+const HEALTH_HEIGHT: u16 = 21;
 const HEALTH_TIMEOUT: f64 = 3.0;
 const WEAKER: [u8; 6] = [233, 17, 18, 20, 27, 45];
 const STRONGER: [u8; 6] = [233, 52, 88, 160, 208, 226];
 const CHANGE_PER_COLOR: f32 = 0.06;
 const LOW_MEMORY: u32 = 20_000;
+const BUSY_PERCENT: u32 = 85;
 
 pub fn draw(frame: &mut Frame, app: &App) {
     if app.show_signals {
@@ -145,6 +146,11 @@ fn warn_if(text: String, is_bad: bool) -> Line<'static> {
     }
 }
 
+fn core_load(workload: &Workload) -> Line<'static> {
+    let [radio, app] = workload.core_percent;
+    warn_if(format!("{radio}% · {app}%"), radio.max(app) >= BUSY_PERCENT)
+}
+
 fn missing_temperature(app: &App) -> &'static str {
     if app.health.len() < TEMPERATURE_CHECKS {
         "checking"
@@ -193,10 +199,13 @@ fn draw_health_summary(frame: &mut Frame, area: Rect, app: &App) {
             "Lost readings",
             warn_if(format!("{recently_lost} in 60s"), recently_lost > 0),
         ),
-        (
-            "Slowest loop",
-            format!("{} ms", health.slowest_loop_ms).into(),
-        ),
+        match &health.workload {
+            Some(workload) => ("CPU load", core_load(workload)),
+            None => (
+                "Slowest loop",
+                format!("{} ms", health.slowest_loop_ms).into(),
+            ),
+        },
     ];
     draw_pairs(frame, area, title, pairs);
 }
@@ -294,6 +303,17 @@ fn draw_health(frame: &mut Frame, area: Rect, app: &App) {
         (
             "Slowest loop",
             format!("{} ms", health.slowest_loop_ms).into(),
+        ),
+        (
+            "CPU load, 2 cores",
+            health
+                .workload
+                .as_ref()
+                .map_or("needs new software".into(), core_load),
+        ),
+        (
+            "CSI rate",
+            format!("{} of {} per second allowed", app.board_rate(), app.rate_hz).into(),
         ),
         ("CSI timing", timing),
         (
@@ -676,7 +696,7 @@ fn draw_wifi(frame: &mut Frame, area: Rect, app: &App) {
             Line::from(format!(
                 "{:.0} of {} requested",
                 app.csi_per_second(),
-                app.rate_hz
+                app.board_rate()
             ))
             .light_yellow()
             .bold(),

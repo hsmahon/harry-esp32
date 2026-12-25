@@ -154,8 +154,8 @@ pub fn mock() -> Source {
                 let (loop_ms, jitter) = (rng.gen_range(4..14), rng.gen_range(600..1400));
                 let peaks = [(); 3].map(|_| rng.gen_range(1..6));
                 lines.push(format!(
-                    "HEALTH,{ms},{temperature:.1},power on,240,{free},81000,63000,290000,{loop_ms},5200,20000,{jitter},{},32,0,{},64,0,{},64,0",
-                    peaks[0], peaks[1], peaks[2]
+                    "HEALTH,{ms},{temperature:.1},power on,240,{free},81000,63000,290000,{loop_ms},5200,20000,{jitter},{},32,0,{},64,0,{},64,0,{},{},50",
+                    peaks[0], peaks[1], peaks[2], rng.gen_range(25..35), rng.gen_range(8..14)
                 ));
             }
             if step % 15 == 0 {

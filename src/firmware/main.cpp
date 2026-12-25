@@ -21,6 +21,15 @@ constexpr uint32_t HOP_MS = 4000;
 constexpr uint32_t LIVE_MS = 100;
 constexpr uint32_t HEALTH_MS = 1000;
 constexpr uint32_t CSI_PAUSE_US = 1000000;
+constexpr uint8_t MAX_RATE_HZ = 200;
+constexpr uint8_t START_RATE_HZ = 100;
+constexpr uint8_t EASED_RATE_HZ = 20;
+constexpr uint8_t RATE_STEP_HZ = 5;
+constexpr uint32_t EASE_HOLD_MS = 10000;
+constexpr uint32_t BUSY_PERCENT = 85;
+constexpr uint32_t LOAD_SAMPLE_US = 1013;
+constexpr uint32_t MEMORY_RESERVE = 40000;
+constexpr uint32_t BLOCK_RESERVE = 20000;
 constexpr size_t CSI_QUEUE_SIZE = 32;
 constexpr size_t BLE_QUEUE_SIZE = 64;
 constexpr size_t WIFI_QUEUE_SIZE = 64;
@@ -187,7 +196,11 @@ static volatile bool link_up = false;
 enum class NextStep { NONE, CONNECT, PASSIVE };
 static NextStep after_scan = NextStep::NONE;
 static bool scanning = false;
-static volatile uint8_t rate_hz = 100;
+static uint8_t wanted_rate_hz = MAX_RATE_HZ;
+static volatile uint8_t rate_hz = START_RATE_HZ;
+static TaskHandle_t idle_task[2];
+static volatile uint32_t load_samples = 0;
+static volatile uint32_t busy_samples[2];
 
 extern "C" bool btInUse() {
   return true;
@@ -1044,6 +1057,53 @@ static void hop_channel(uint32_t now) {
   esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
 }
 
+static void IRAM_ATTR sample_load() {
+  load_samples++;
+  for (int core = 0; core < 2; core++) {
+    if (xTaskGetCurrentTaskHandleForCPU(core) != idle_task[core]) busy_samples[core]++;
+  }
+}
+
+static void start_load_meter() {
+  for (int core = 0; core < 2; core++) idle_task[core] = xTaskGetIdleTaskHandleForCPU(core);
+  hw_timer_t* timer = timerBegin(0, 80, true);
+  timerAttachInterrupt(timer, sample_load, false);
+  timerAlarmWrite(timer, LOAD_SAMPLE_US, true);
+  timerAlarmEnable(timer);
+}
+
+static void measure_load(uint32_t (&load)[2]) {
+  static uint32_t last_samples = 0;
+  static uint32_t last_busy[2];
+  const uint32_t samples = load_samples;
+  const uint32_t taken = std::max<uint32_t>(samples - last_samples, 1);
+  last_samples = samples;
+  for (int core = 0; core < 2; core++) {
+    const uint32_t busy = busy_samples[core];
+    load[core] = std::min<uint32_t>(100 * (busy - last_busy[core]) / taken, 100);
+    last_busy[core] = busy;
+  }
+}
+
+static void govern_rate(uint32_t now, uint32_t load) {
+  static uint32_t eased_at = 0;
+  static uint32_t last_dropped = 0;
+  const uint32_t dropped = csi_health.dropped + ble_health.dropped + wifi_health.dropped;
+  const bool strained = dropped != last_dropped || csi_health.peak > CSI_QUEUE_SIZE * 3 / 4 || load > BUSY_PERCENT ||
+                        ESP.getFreeHeap() < MEMORY_RESERVE || ESP.getMaxAllocHeap() < BLOCK_RESERVE;
+  last_dropped = dropped;
+  if (!connected) {
+    rate_hz = std::min(wanted_rate_hz, START_RATE_HZ);
+  } else if (strained) {
+    rate_hz = std::min<uint8_t>(wanted_rate_hz, std::max<uint8_t>(EASED_RATE_HZ, rate_hz * 3 / 4));
+    eased_at = now;
+  } else if (rate_hz > wanted_rate_hz) {
+    rate_hz = wanted_rate_hz;
+  } else if (now - eased_at > EASE_HOLD_MS) {
+    rate_hz = std::min<uint8_t>(wanted_rate_hz, rate_hz + RATE_STEP_HZ);
+  }
+}
+
 static void ping_task(void*) {
   struct {
     icmp_echo_hdr header;
@@ -1053,6 +1113,8 @@ static void ping_task(void*) {
   sockaddr_in router = {};
   router.sin_family = AF_INET;
   const int sock = lwip_socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+  TickType_t woke_at = xTaskGetTickCount();
+  uint32_t wait_us = 0;
   for (uint16_t seq = 0;; seq++) {
     if (connected && !gatt.busy) {
       router.sin_addr.s_addr = static_cast<uint32_t>(WiFi.gatewayIP());
@@ -1061,7 +1123,10 @@ static void ping_task(void*) {
       packet.header.chksum = inet_chksum(&packet, sizeof(packet));
       lwip_sendto(sock, &packet, sizeof(packet), 0, reinterpret_cast<sockaddr*>(&router), sizeof(router));
     }
-    vTaskDelay(pdMS_TO_TICKS(1000 / rate_hz));
+    wait_us += 1000000 / rate_hz;
+    if (xTaskGetTickCount() - woke_at > pdMS_TO_TICKS(50)) woke_at = xTaskGetTickCount();
+    vTaskDelayUntil(&woke_at, pdMS_TO_TICKS(wait_us / 1000));
+    wait_us %= 1000;
   }
 }
 
@@ -1073,7 +1138,8 @@ static void handle_command(const String& command) {
     password = command.substring(split + 1);
     connect_wifi();
   } else if (command.startsWith("RATE ")) {
-    rate_hz = constrain(command.substring(5).toInt(), 1, 100);
+    wanted_rate_hz = constrain(command.substring(5).toInt(), 1, MAX_RATE_HZ);
+    if (rate_hz > wanted_rate_hz) rate_hz = wanted_rate_hz;
   } else if (command.startsWith("INSPECT BLE ")) {
     inspect_bluetooth(command.substring(12, 24), command.substring(25).toInt());
   } else if (command.startsWith("INSPECT WIFI ")) {
@@ -1133,42 +1199,44 @@ static void send_health(uint32_t now) {
   const CsiTiming timing = csi_timing;
   csi_timing = CsiTiming();
   portEXIT_CRITICAL(&stats_mux);
+  uint32_t load[2];
+  measure_load(load);
   const double gap = timing.gaps ? static_cast<double>(timing.sum_us) / timing.gaps : 0;
   const double variance = timing.gaps ? static_cast<double>(timing.sum_squares) / timing.gaps - gap * gap : 0;
-  Serial.printf("HEALTH,%u,%.1f,%s,%u,%u,%u,%u,%u,%u,%u,%.0f,%.0f,%u,%u,%u,%u,%u,%u,%u,%u,%u\n", now, temperatureRead(),
+  Serial.printf("HEALTH,%u,%.1f,%s,%u,%u,%u,%u,%u,%u,%u,%.0f,%.0f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n", now, temperatureRead(),
                 reset_name(esp_reset_reason()), ESP.getCpuFreqMHz(), ESP.getFreeHeap(), ESP.getMinFreeHeap(),
                 ESP.getMaxAllocHeap(), ESP.getHeapSize(), slowest_loop_ms, uxTaskGetStackHighWaterMark(nullptr), gap,
                 sqrt(std::max(variance, 0.0)), csi_health.peak, CSI_QUEUE_SIZE, csi_health.dropped.load(),
                 ble_health.peak, BLE_QUEUE_SIZE, ble_health.dropped.load(), wifi_health.peak, WIFI_QUEUE_SIZE,
-                wifi_health.dropped.load());
+                wifi_health.dropped.load(), load[0], load[1], rate_hz);
+  govern_rate(now, std::max(load[0], load[1]));
   csi_health.peak = ble_health.peak = wifi_health.peak = slowest_loop_ms = 0;
 }
 
-static void note_depth(QueueHandle_t queue, QueueHealth& health) {
-  health.peak = std::max<uint32_t>(health.peak, uxQueueMessagesWaiting(queue));
+static uint32_t note_depth(QueueHandle_t queue, QueueHealth& health) {
+  const uint32_t waiting = uxQueueMessagesWaiting(queue);
+  health.peak = std::max(health.peak, waiting);
+  return waiting;
 }
 
 static void send_queued() {
-  note_depth(csi_queue, csi_health);
   char mac[13];
   CsiFrame csi;
-  while (xQueueReceive(csi_queue, &csi, 0)) {
+  for (uint32_t left = note_depth(csi_queue, csi_health); left && xQueueReceive(csi_queue, &csi, 0); left--) {
     char iq[2 * CSI_LEN + 1];
     to_hex(csi.iq, CSI_LEN, iq);
     Serial.printf("CSI,%u,%u,%d,%d,%d,%s\n", csi.ms, csi.channel, csi.rssi, csi.noise_floor, csi.first_word_invalid,
                   iq);
   }
-  note_depth(ble_queue, ble_health);
   BleAdvert ble;
-  while (xQueueReceive(ble_queue, &ble, 0)) {
+  for (uint32_t left = note_depth(ble_queue, ble_health); left && xQueueReceive(ble_queue, &ble, 0); left--) {
     to_hex(ble.mac, sizeof(ble.mac), mac);
     Serial.printf("BLE,%u,%s,%d,%d,%u,%d,%s,%s,%u,%.1f\n", ble.ms, mac, ble.signal.average, ble.tx_power, ble.addr_type,
                   ble.accepts_connections, ble.vendor,
                   ble.name, ble.signal.readings, ble.signal.spread);
   }
-  note_depth(wifi_queue, wifi_health);
   WifiFrame wifi;
-  while (xQueueReceive(wifi_queue, &wifi, 0)) {
+  for (uint32_t left = note_depth(wifi_queue, wifi_health); left && xQueueReceive(wifi_queue, &wifi, 0); left--) {
     char network[13];
     to_hex(wifi.mac, sizeof(wifi.mac), mac);
     to_hex(wifi.network, sizeof(wifi.network), network);
@@ -1195,6 +1263,7 @@ void setup() {
   WiFi.setSleep(true);
   start_ble();
   start_monitor();
+  start_load_meter();
   xTaskCreatePinnedToCore(ping_task, "ping", 4096, nullptr, 2, nullptr, 0);
   Serial.println("\nBOOT");
 }

@@ -35,7 +35,7 @@ An ESP32 is a tiny computer, about the size of a stick of gum, that can hear Wi-
 
 ## What you need
 
-- An **ESP32 board** (the common "ESP32 DevKit" kind)
+- An **ESP32 board**, such as the [Inland ESP32 with USB-C from Micro Center](https://www.microcenter.com/product/704601/inland-esp32-wroom-core-board-with-usb-c-wifi-bluetooth-dual-core-microcontroller-for-arduino)
 - A **USB cable that carries data**. Some cables only charge.
 - A computer running **Linux or macOS**
 - Two free tools: [Rust](https://rustup.rs), which builds the app, and [PlatformIO](https://docs.platformio.org/en/latest/core/installation/index.html), which puts the software on the board
@@ -90,7 +90,9 @@ Make the window as big as you can. Some charts only appear when there's room.
 Press `v` to switch to a second page, and `v` again to go back.
 
 - **CSI Waterfall:** each row is a quarter of a second and each column is one slice of the Wi-Fi signal. Dark means nothing changed. Movement shows up as bands of color. It only works when the board has joined your Wi-Fi.
-- **Firmware Health:** the board's temperature, memory, uptime, timing and any data it had to throw away.
+- **Firmware Health:** the board's temperature, memory, processor load, uptime, timing and any data it had to throw away.
+
+The board reads your Wi-Fi up to 200 times a second. If it gets too busy or runs low on memory, it slows down by itself, then speeds back up. Press `-` or `+` to change the limit.
 
 The temperature is the chip's own, not the room's. The sensor isn't calibrated, so the number can be far off. Use it to see whether the chip is warming up or cooling down. Some ESP32 chips have no working sensor, and the app says so.
 
@@ -157,3 +159,9 @@ It may be too far away or already connected to your phone. Move it closer, close
 
 **Can I use this as an alarm or safety device?**
 No. It's for learning and fun, and it can miss things.
+
+---
+
+<p align="center">
+  <b>Happy Holidays 2026!</b>
+</p>

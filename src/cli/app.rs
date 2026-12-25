@@ -32,6 +32,7 @@ const SERIAL_WINDOW: f64 = 5.0;
 const STUCK_TEMPERATURE: f32 = 53.3;
 pub const TEMPERATURE_CHECKS: usize = 3;
 const CYCLE_PAUSE: f64 = 5.0;
+const MAX_RATE: u8 = 200;
 pub const DEFAULT_SENSITIVITY: u8 = 5;
 const DATA_TIMEOUT: f64 = 3.0;
 pub const PRESENCE_HOLD: f64 = 60.0;
@@ -379,7 +380,7 @@ impl App {
             devices: HashMap::new(),
             wifi_devices: HashMap::new(),
             now: 0.0,
-            rate_hz: 100,
+            rate_hz: MAX_RATE,
             link: "waiting".into(),
             ip: None,
             live: VecDeque::new(),
@@ -430,7 +431,10 @@ impl App {
     }
 
     pub fn change_rate(&mut self, delta: i8) {
-        self.rate_hz = self.rate_hz.saturating_add_signed(delta).clamp(10, 100);
+        self.rate_hz = self
+            .rate_hz
+            .saturating_add_signed(delta)
+            .clamp(10, MAX_RATE);
         self.send(format!("RATE {}", self.rate_hz));
     }
 
@@ -807,6 +811,13 @@ impl App {
             .push_back((now, fused, is_small || fused >= MOTION_THRESHOLD));
         self.motion_history
             .retain(|(time, ..)| now - time <= PRESENCE_HOLD);
+    }
+
+    pub fn board_rate(&self) -> u32 {
+        self.health
+            .back()
+            .and_then(|(_, health)| health.workload.as_ref())
+            .map_or(self.rate_hz as u32, |workload| workload.rate_hz)
     }
 
     pub fn serial_bytes_per_second(&self) -> f64 {
@@ -1326,7 +1337,7 @@ mod tests {
     #[test]
     fn board_is_configured_at_start_and_after_reboot() {
         let (mut app, sent) = app(Some(("Home".into(), "secret".into())));
-        let expected = ["RATE 100", "SCAN", "WIFI\tHome\tsecret"];
+        let expected = ["RATE 200", "SCAN", "WIFI\tHome\tsecret"];
         assert_eq!(sent.try_iter().collect::<Vec<_>>(), expected);
         feed(&mut app, 1.0, "BOOT");
         assert_eq!(sent.try_iter().collect::<Vec<_>>(), expected);
