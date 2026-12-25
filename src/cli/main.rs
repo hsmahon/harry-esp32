@@ -52,12 +52,12 @@ struct Args {
     mock: bool,
     #[arg(long, value_name = "FILE", conflicts_with_all = ["mock", "ssid"], help = "Play back a recording made with the r key")]
     replay: Option<PathBuf>,
-    #[arg(long, requires = "replay", conflicts_with_all = ["report", "mock"], default_value_t = 1.0, value_parser = speed, help = "Playback speed from 0.1 to 20")]
+    #[arg(long, requires = "replay", conflicts_with_all = ["report", "mock", "ssid"], default_value_t = 1.0, value_parser = speed, help = "Playback speed from 0.1 to 20")]
     speed: f64,
     #[arg(
         long,
         requires = "replay",
-        conflicts_with = "mock",
+        conflicts_with_all = ["mock", "ssid"],
         help = "Print how well motion detection matched each label, then exit"
     )]
     report: bool,
@@ -232,7 +232,21 @@ fn on_key(app: &mut App, key: KeyCode) {
 
 #[cfg(test)]
 mod tests {
-    use super::feet;
+    use super::{feet, Args};
+    use clap::Parser;
+
+    #[test]
+    fn replay_options_need_a_replay() {
+        let accepts = |line: &str| Args::try_parse_from(line.split(' ')).is_ok();
+        for mode in ["--mock", "--ssid Home", "--port x"] {
+            assert!(accepts(&format!("app {mode}")));
+            for option in ["--report", "--speed 2"] {
+                assert!(!accepts(&format!("app {mode} {option}")), "{mode} {option}");
+            }
+        }
+        assert!(accepts("app --replay x --report"));
+        assert!(accepts("app --replay x --speed 2"));
+    }
 
     #[test]
     fn reads_feet_and_inches() {
