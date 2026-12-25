@@ -29,6 +29,7 @@ constexpr uint16_t RATE_STEP_HZ = 20;
 constexpr uint32_t PROBE_MS = 4000;
 constexpr uint32_t AIR_HOLD_MS = 60000;
 constexpr uint8_t FAILED_CLIMBS = 2;
+constexpr uint32_t OPEN_TIMEOUT_MS = 40000;
 constexpr uint32_t PAYLOAD_REPEAT_MS = 5000;
 constexpr size_t LONGEST_BODY = 160;
 constexpr uint32_t EASE_HOLD_MS = 10000;
@@ -435,9 +436,11 @@ static void report(const char* kind, const uint8_t* mac, const char* detail) {
 }
 
 static volatile bool bluetooth_paused = false;
+static volatile bool opening = false;
+static volatile uint32_t opening_at = 0;
 
 static void resume_scanning() {
-  if (!bluetooth_paused) esp_ble_gap_start_scanning(0);
+  if (!bluetooth_paused && !opening) esp_ble_gap_start_scanning(0);
 }
 
 static void release_gatt() {
@@ -466,7 +469,10 @@ static void open_gatt() {
   gatt.services = gatt.reads = gatt.next_read = 0;
   report("TRYING", gatt.mac, String(gatt.attempt).c_str());
   esp_ble_gap_set_prefer_conn_params(gatt.mac, 24, 40, 0, 600);
+  opening = true;
+  opening_at = millis();
   if (esp_ble_gattc_open(gatt_interface, gatt.mac, gatt.addr_type, true) != ESP_OK) {
+    opening = false;
     finish_gatt("could not start a connection");
   }
 }
@@ -530,10 +536,12 @@ static void on_gatt_event(esp_gattc_cb_event_t event, esp_gatt_if_t interface, e
   }
   GattLock lock;
   if (event == ESP_GATTC_OPEN_EVT) {
+    opening = false;
     const bool opened = param->open.status == ESP_GATT_OK;
     const bool expected = gatt.busy && !gatt.closing && !gatt.connected && memcmp(param->open.remote_bda, gatt.mac, 6) == 0;
     if (!expected) {
       if (opened) esp_ble_gattc_close(interface, param->open.conn_id);
+      if (!gatt.busy) resume_scanning();
       return;
     }
     if (!opened) {
@@ -591,6 +599,10 @@ static void inspect_bluetooth(const String& mac, int addr_type) {
     report("DONE", address, "Bluetooth is paused");
     return;
   }
+  if (opening && !gatt.busy) {
+    report("DONE", address, "still ending the last connection, try again in 30 seconds");
+    return;
+  }
   if (gatt.busy) {
     if (!gatt.closing && memcmp(address, gatt.mac, 6) == 0) return;
     report("DONE", address, "busy with another device, try again shortly");
@@ -624,11 +636,16 @@ static void pause_bluetooth(bool pause) {
 
 static void watch_gatt(uint32_t now) {
   GattLock lock;
-  if (!gatt.busy) return;
+  if (!gatt.busy) {
+    if (opening && has_elapsed(now, opening_at, OPEN_TIMEOUT_MS)) {
+      opening = false;
+      resume_scanning();
+    }
+    return;
+  }
   if (gatt.closing) {
     if (has_elapsed(now, gatt.closing_at, CLOSE_TIMEOUT_MS)) release_gatt();
   } else if (has_elapsed(now, gatt.started_at, INSPECT_TIMEOUT_MS)) {
-    esp_ble_gap_disconnect(gatt.mac);
     finish_gatt("no answer. It may be too far away or already connected to a phone");
   } else if (gatt.retry_at && static_cast<int32_t>(now - gatt.retry_at) >= 0) {
     open_gatt();
