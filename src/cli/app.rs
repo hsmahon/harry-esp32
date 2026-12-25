@@ -661,6 +661,11 @@ impl App {
                     }) {
                         inspection.mac.clone_from(&advert.mac);
                     }
+                    for (table, mac) in &mut self.cycle {
+                        if *table == ActiveTable::Bluetooth && *mac == old_mac {
+                            mac.clone_from(&advert.mac);
+                        }
+                    }
                     device.previous_macs.push(old_mac);
                     self.devices.insert(advert.mac.clone(), device);
                 }
@@ -1651,6 +1656,30 @@ mod tests {
         );
         feed(&mut app, 2.0, "BOOT");
         assert!(!app.has_temperature);
+    }
+
+    #[test]
+    fn cycling_keeps_its_place_when_an_address_rotates() {
+        let (mut app, _sent) = app(None);
+        let irk = [0x12; 16];
+        app.enroll(EnrolledDevice {
+            name: "Phone".into(),
+            irk,
+        });
+        let first = crate::irk::generate_rpa(&irk, [0, 1, 2]);
+        let second = crate::irk::generate_rpa(&irk, [0, 3, 4]);
+        feed(&mut app, 1.0, "BLE,1,aabbcc000001,-50,127,0,1,,A");
+        feed(&mut app, 1.0, &format!("BLE,1,{first},-60,127,1,1,,"));
+        feed(&mut app, 1.0, "BLE,1,aabbcc000003,-90,127,0,1,,C");
+        app.cycle_distance(1);
+        app.cycle_distance(1);
+        assert_eq!(app.bluetooth_view.selected.as_ref(), Some(&first));
+        for _ in 0..12 {
+            feed(&mut app, 2.0, &format!("BLE,1,{second},-30,127,1,1,,"));
+        }
+        assert_eq!(app.devices()[0].mac, second);
+        app.cycle_distance(1);
+        assert_eq!(app.bluetooth_view.selected.as_deref(), Some("aabbcc000003"));
     }
 
     #[test]
