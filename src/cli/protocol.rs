@@ -25,6 +25,32 @@ pub struct Csi {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Queue {
+    pub peak: u32,
+    pub size: u32,
+    pub dropped: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Health {
+    pub uptime_ms: u32,
+    pub temperature: f32,
+    pub reset: String,
+    pub cpu_mhz: u32,
+    pub free_memory: u32,
+    pub lowest_memory: u32,
+    pub largest_block: u32,
+    pub total_memory: u32,
+    pub slowest_loop_ms: u32,
+    pub free_stack: u32,
+    pub csi_gap_us: f32,
+    pub csi_jitter_us: f32,
+    pub csi: Queue,
+    pub bluetooth: Queue,
+    pub wifi: Queue,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Advert {
     pub mac: String,
     pub rssi: i32,
@@ -76,6 +102,7 @@ pub enum Message {
     Router(ScannedRouter),
     WifiFrame(WifiFrame),
     Live(Live),
+    Health(Health),
     Csi(Box<Csi>),
     Advert(Advert),
     Error(String),
@@ -124,6 +151,9 @@ pub fn parse(line: &str) -> Option<Message> {
             data: next(&mut fields)?,
             control: next(&mut fields)?,
         })),
+        "HEALTH" => parse_health(&mut fields)
+            .filter(|health| health.free_memory <= health.total_memory && fields.next().is_none())
+            .map(Message::Health),
         "CSI" => parse_csi(&mut fields),
         "BLE" => Some(Message::Advert(Advert {
             mac: mac(fields.next()?)?,
@@ -223,6 +253,33 @@ fn parse_event(rest: &str) -> Option<Message> {
     })
 }
 
+fn parse_health(fields: &mut Split<char>) -> Option<Health> {
+    let queue = |fields: &mut Split<char>| {
+        Some(Queue {
+            peak: next(fields)?,
+            size: next(fields)?,
+            dropped: next(fields)?,
+        })
+    };
+    Some(Health {
+        uptime_ms: next(fields)?,
+        temperature: next(fields)?,
+        reset: fields.next()?.into(),
+        cpu_mhz: next(fields)?,
+        free_memory: next(fields)?,
+        lowest_memory: next(fields)?,
+        largest_block: next(fields)?,
+        total_memory: next(fields)?,
+        slowest_loop_ms: next(fields)?,
+        free_stack: next(fields)?,
+        csi_gap_us: next(fields)?,
+        csi_jitter_us: next(fields)?,
+        csi: queue(fields)?,
+        bluetooth: queue(fields)?,
+        wifi: queue(fields)?,
+    })
+}
+
 fn parse_csi(fields: &mut Split<char>) -> Option<Message> {
     let ms = next(fields)?;
     let channel = next(fields)?;
@@ -276,12 +333,28 @@ mod tests {
             "",
             "noise",
             "LIVE,1,2",
+            "HEALTH,1000,48.9,power on,240,1,2",
+            "HEALTH,5000,48.9,power on,240,90000,80000,60000,30000,12,5000,10010,850,3,32,1,2,64,0,4,64,7",
+            "HEALTH,5000,48.9,power on,240,90000,80000,60000,300000,12,5000,10010,850,3,32,1,2,64,0,4,64,7,9",
             "CSI,42,11,-72,-95,0,fd04",
             "BLE,1,zz,-60,127,0,1,,",
             &format!("CSI,42,11,-72,-95,0,{}", "zz".repeat(128)),
         ] {
             assert_eq!(parse(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn parses_health() {
+        let line = "HEALTH,5000,48.9,power on,240,90000,80000,60000,300000,12,5000,10010,850,3,32,1,2,64,0,4,64,7";
+        let Some(Message::Health(health)) = parse(line) else {
+            panic!()
+        };
+        assert_eq!((health.uptime_ms, health.temperature), (5000, 48.9));
+        assert_eq!((health.reset.as_str(), health.cpu_mhz), ("power on", 240));
+        assert_eq!((health.csi_gap_us, health.csi_jitter_us), (10010.0, 850.0));
+        let dropped = [&health.csi, &health.bluetooth, &health.wifi].map(|q| q.dropped);
+        assert_eq!(dropped, [1, 0, 7]);
     }
 
     #[test]

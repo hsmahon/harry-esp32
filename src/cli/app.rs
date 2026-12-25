@@ -5,10 +5,10 @@ use std::time::Instant;
 
 use crate::irk::{read_irks, EnrolledDevice, IrkRegistry};
 use crate::protocol::{
-    parse, Advert, Csi, Finding, Live, Message, ScannedRouter, Sender, WifiFrame,
+    parse, Advert, Csi, Finding, Health, Live, Message, ScannedRouter, Sender, WifiFrame,
 };
 use crate::services;
-use crate::signal::{self, Estimate, MotionSensor, Rssi};
+use crate::signal::{self, Estimate, MotionSensor, RangeModel, Rssi, Waterfall};
 use crate::source::Source;
 use crate::vendors;
 use crate::view::{Entry, View};
@@ -27,6 +27,11 @@ const BLUETOOTH_CALIBRATION_SAMPLES: usize = 8;
 const CALIBRATION_FILE: &str = "calibration.csv";
 const LIVE_HISTORY: f64 = 30.0;
 const CSI_HISTORY: f64 = 5.0;
+const HEALTH_HISTORY: f64 = 60.0;
+const SERIAL_WINDOW: f64 = 5.0;
+const STUCK_TEMPERATURE: f32 = 53.3;
+pub const TEMPERATURE_CHECKS: usize = 3;
+const CYCLE_PAUSE: f64 = 5.0;
 pub const DEFAULT_SENSITIVITY: u8 = 5;
 const DATA_TIMEOUT: f64 = 3.0;
 pub const PRESENCE_HOLD: f64 = 60.0;
@@ -86,14 +91,19 @@ impl Device {
             Some(power @ -20..=20) => (power as f32 - 69.0).clamp(-68.0, -48.0),
             _ => -59.0,
         };
-        let error = if self.is_calibrated { 4.0 } else { 6.0 };
-        let level = self.rssi.unobstructed();
-        self.estimate = signal::estimate(
-            level,
-            measured.unwrap_or(expected),
-            BLUETOOTH_PATH_LOSS,
-            error,
-        );
+        let reference_error = match self.tx_power {
+            _ if self.is_calibrated => 2.0,
+            _ if self.is_wearable() => 5.0,
+            Some(-100..=-30) => 3.0,
+            _ => 5.0,
+        };
+        let model = RangeModel {
+            level_at_1m: measured.unwrap_or(expected),
+            reference_error,
+            path_loss: BLUETOOTH_PATH_LOSS,
+            measured_distance: None,
+        };
+        self.estimate = model.estimate(self.rssi.unobstructed(), self.rssi.steady.error());
     }
 
     fn calibration_key(&self) -> &str {
@@ -225,14 +235,19 @@ impl WifiDevice {
         }
     }
 
-    fn locate(&mut self, router_offset: f32) {
-        let (level_at_1m, error) = if self.is_router {
-            (ROUTER_LEVEL_AT_1M + router_offset, 5.0)
-        } else {
-            (CLIENT_LEVEL_AT_1M, 8.0)
+    fn locate(&mut self, router_offset: Option<f32>, measured_distance: Option<f32>) {
+        let (level_at_1m, reference_error) = match (self.is_router, router_offset) {
+            (true, Some(offset)) => (ROUTER_LEVEL_AT_1M + offset, 3.0),
+            (true, None) => (ROUTER_LEVEL_AT_1M, 5.0),
+            (false, _) => (CLIENT_LEVEL_AT_1M, 6.0),
         };
-        self.estimate =
-            signal::estimate(self.rssi.steady.level, level_at_1m, WIFI_PATH_LOSS, error);
+        let model = RangeModel {
+            level_at_1m,
+            reference_error,
+            path_loss: WIFI_PATH_LOSS,
+            measured_distance,
+        };
+        self.estimate = model.estimate(self.rssi.steady.level, self.rssi.steady.error());
     }
 }
 
@@ -289,6 +304,9 @@ pub struct App {
     irks: IrkRegistry,
     router_distance: Option<f32>,
     router_offset: Option<f32>,
+    measured_router: Option<String>,
+    cycle: Vec<(ActiveTable, String)>,
+    cycled_at: f64,
     connecting: Option<(String, f64)>,
     bluetooth_resumed: f64,
     wifi: Option<(String, String)>,
@@ -309,6 +327,12 @@ pub struct App {
     pub notice: String,
     pub live: VecDeque<(f64, Live)>,
     pub csi: VecDeque<(f64, Csi)>,
+    pub waterfall: Waterfall,
+    pub health: VecDeque<(f64, Health)>,
+    serial_bytes: VecDeque<(f64, usize)>,
+    pub has_temperature: bool,
+    pub unreadable_lines: u32,
+    pub show_signals: bool,
     pub energy: VecDeque<f32>,
     pub adverts: VecDeque<f64>,
     pub total_packets: u64,
@@ -338,6 +362,9 @@ impl App {
             irks: read_irks(&data_dir),
             router_distance,
             router_offset: None,
+            measured_router: None,
+            cycle: Vec::new(),
+            cycled_at: 0.0,
             connecting: None,
             bluetooth_resumed: 0.0,
             wifi,
@@ -357,6 +384,12 @@ impl App {
             ip: None,
             live: VecDeque::new(),
             csi: VecDeque::new(),
+            waterfall: Waterfall::default(),
+            health: VecDeque::new(),
+            serial_bytes: VecDeque::new(),
+            has_temperature: false,
+            unreadable_lines: 0,
+            show_signals: false,
             energy: VecDeque::new(),
             adverts: VecDeque::new(),
             total_packets: 0,
@@ -407,11 +440,16 @@ impl App {
 
     pub fn update(&mut self) {
         self.now = self.started.elapsed().as_secs_f64();
+        self.waterfall.advance(self.now);
+        let mut bytes = 0;
         while let Ok(line) = self.source.lines.try_recv() {
-            if let Some(message) = parse(&line) {
-                self.handle(message);
+            bytes += line.len() + 1;
+            match parse(&line) {
+                Some(message) => self.handle(message),
+                None => self.unreadable_lines += !line.is_empty() as u32,
             }
         }
+        self.serial_bytes.push_back((self.now, bytes));
         self.refresh();
     }
 
@@ -424,10 +462,14 @@ impl App {
                     inspection.status = "The ESP32 restarted. Press Enter to try again".into();
                 }
                 self.notice = "ESP32 started".into();
+                self.health.clear();
+                self.has_temperature = false;
+                self.unreadable_lines = 0;
                 self.configure_board();
             }
             Message::Connecting(ssid) => {
                 self.link = "connecting".into();
+                self.waterfall.clear();
                 self.ip = None;
                 self.notice = format!("Connecting to {ssid}");
             }
@@ -458,7 +500,16 @@ impl App {
                 self.peak_packets = self.peak_packets.max(live.packets * 10);
                 self.live.push_back((self.now, live));
             }
+            Message::Health(health) => {
+                self.health.push_back((self.now, health));
+                let recent = self.health.iter().rev().take(TEMPERATURE_CHECKS);
+                self.has_temperature |= self.health.len() >= TEMPERATURE_CHECKS
+                    && recent
+                        .into_iter()
+                        .all(|(_, h)| (h.temperature - STUCK_TEMPERATURE).abs() >= 0.05);
+            }
             Message::Csi(csi) => {
+                self.waterfall.push(&csi);
                 push_capped(&mut self.energy, signal::mean(&csi.amplitudes), 60);
                 self.sensor.push(&csi);
                 self.csi.push_back((self.now, *csi));
@@ -470,7 +521,8 @@ impl App {
 
     fn wifi_device(&mut self, mac: String, rssi: i32, is_router: bool) -> &mut WifiDevice {
         let now = self.now;
-        let router_offset = self.router_offset.unwrap_or(0.0);
+        let router_offset = self.router_offset;
+        let measured = self.measured_distance(&mac);
         let device = self
             .wifi_devices
             .entry(mac.clone())
@@ -492,7 +544,7 @@ impl App {
             });
         device.is_router |= is_router;
         device.rssi.push(now, rssi);
-        device.locate(router_offset);
+        device.locate(router_offset, measured);
         device
     }
 
@@ -521,6 +573,11 @@ impl App {
         device.channel = scanned.channel;
     }
 
+    fn measured_distance(&self, mac: &str) -> Option<f32> {
+        self.router_distance
+            .filter(|_| self.measured_router.as_deref() == Some(mac))
+    }
+
     fn calibrate_router(&mut self) {
         let (Some(meters), None, Some(ssid)) =
             (self.router_distance, self.router_offset, self.ssid())
@@ -534,10 +591,13 @@ impl App {
         if let Some(router) = own {
             let expected = ROUTER_LEVEL_AT_1M - 10.0 * WIFI_PATH_LOSS * meters.log10();
             let offset = router.rssi.steady.level - expected;
+            let mac = router.mac.clone();
             self.router_offset = Some(offset);
-            self.wifi_devices
-                .values_mut()
-                .for_each(|device| device.locate(offset));
+            for device in self.wifi_devices.values_mut() {
+                let measured = (device.mac == mac).then_some(meters);
+                device.locate(Some(offset), measured);
+            }
+            self.measured_router = Some(mac);
             self.notice = format!("Router distances calibrated ({offset:+.0} dB)");
         }
     }
@@ -600,6 +660,11 @@ impl App {
                         inspection.table == ActiveTable::Bluetooth && inspection.mac == old_mac
                     }) {
                         inspection.mac.clone_from(&advert.mac);
+                    }
+                    for (table, mac) in &mut self.cycle {
+                        if *table == ActiveTable::Bluetooth && *mac == old_mac {
+                            mac.clone_from(&advert.mac);
+                        }
                     }
                     device.previous_macs.push(old_mac);
                     self.devices.insert(advert.mac.clone(), device);
@@ -671,6 +736,11 @@ impl App {
             .retain(|_, device| now - device.rssi.last_seen <= WIFI_TIMEOUT);
         self.live.retain(|(time, _)| now - time <= LIVE_HISTORY);
         self.csi.retain(|(time, _)| now - time <= CSI_HISTORY);
+        while self.health.len() > 1 && now - self.health[0].0 > HEALTH_HISTORY {
+            self.health.pop_front();
+        }
+        self.serial_bytes
+            .retain(|(time, _)| now - time <= SERIAL_WINDOW);
         self.adverts.retain(|time| now - time <= LIVE_HISTORY);
 
         if now - self.motion_updated < 0.1 && now > 0.0 {
@@ -737,6 +807,11 @@ impl App {
             .push_back((now, fused, is_small || fused >= MOTION_THRESHOLD));
         self.motion_history
             .retain(|(time, ..)| now - time <= PRESENCE_HOLD);
+    }
+
+    pub fn serial_bytes_per_second(&self) -> f64 {
+        let bytes: usize = self.serial_bytes.iter().map(|(_, bytes)| bytes).sum();
+        bytes as f64 / self.now.clamp(1.0, SERIAL_WINDOW)
     }
 
     pub fn live_within(&self, seconds: f64) -> Vec<&Live> {
@@ -868,6 +943,68 @@ impl App {
                 _ => maker(),
             },
         }
+    }
+
+    fn by_distance(&self) -> Vec<(ActiveTable, String)> {
+        let wifi = self
+            .wifi_devices
+            .values()
+            .map(|d| (d.estimate.distance, ActiveTable::Wifi, &d.mac));
+        let bluetooth = self
+            .devices
+            .values()
+            .map(|d| (d.estimate.distance, ActiveTable::Bluetooth, &d.mac));
+        let mut all: Vec<_> = wifi.chain(bluetooth).collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(b.2)));
+        all.into_iter()
+            .map(|(_, table, mac)| (table, mac.clone()))
+            .collect()
+    }
+
+    pub fn cycle_distance(&mut self, delta: isize) {
+        if self.now - self.cycled_at > CYCLE_PAUSE {
+            self.cycle.clear();
+        }
+        self.cycled_at = self.now;
+        let nearest = self.by_distance();
+        let mut all = std::mem::take(&mut self.cycle);
+        all.retain(|device| nearest.contains(device));
+        let current = (self.active, self.active_view().selected.clone());
+        if !all
+            .iter()
+            .any(|(table, mac)| (*table, Some(mac)) == (current.0, current.1.as_ref()))
+        {
+            all = nearest;
+        } else {
+            for device in nearest {
+                if !all.contains(&device) {
+                    all.push(device);
+                }
+            }
+        }
+        if all.is_empty() {
+            return;
+        }
+        let position = all
+            .iter()
+            .position(|(table, mac)| (*table, Some(mac)) == (current.0, current.1.as_ref()));
+        let next = match position {
+            Some(index) => (index as isize + delta).rem_euclid(all.len() as isize) as usize,
+            None if delta < 0 => all.len() - 1,
+            None => 0,
+        };
+        let (table, mac) = all[next].clone();
+        self.active = table;
+        let is_listed = match table {
+            ActiveTable::Wifi => self.arranged_wifi().iter().any(|d| d.mac == mac),
+            ActiveTable::Bluetooth => self.arranged_bluetooth().iter().any(|d| d.mac == mac),
+        };
+        let view = self.active_view();
+        if !is_listed {
+            view.filter = None;
+        }
+        view.selected = Some(mac);
+        self.cycle = all;
     }
 
     pub fn arranged_wifi(&self) -> Vec<&WifiDevice> {
@@ -1176,6 +1313,11 @@ mod tests {
         (App::new(source, wifi, "unused".into(), None), sent)
     }
 
+    fn assert_near(estimate: &Estimate, meters: f32, tolerance: f32) {
+        assert!((estimate.distance / meters - 1.0).abs() < tolerance);
+        assert!((estimate.nearest..estimate.farthest).contains(&meters));
+    }
+
     fn feed(app: &mut App, now: f64, line: &str) {
         app.now = now;
         app.handle(parse(line).unwrap());
@@ -1214,7 +1356,7 @@ mod tests {
             devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
             ["B", "A"]
         );
-        assert!((devices[0].estimate.distance - 1.0).abs() < 0.001);
+        assert_near(&devices[0].estimate, 1.0, 0.25);
         assert!((devices[1].level + 63.913).abs() < 0.001);
         assert!(devices[1].rssi.is_moving() && !devices[0].rssi.is_moving());
         assert_eq!(app.bluetooth_motion(), 38);
@@ -1411,8 +1553,29 @@ mod tests {
             .map(|d| app.wifi_label(d))
             .collect();
         assert_eq!(labels, ["Private 0004 on Home", "Home"]);
-        assert!((app.routers()[0].estimate.distance - 11.659).abs() < 0.001);
+        assert_near(&app.routers()[0].estimate, 11.659, 0.25);
         assert_eq!(app.routers().len(), 1);
+    }
+
+    #[test]
+    fn cycling_visits_every_device_by_distance_and_wraps() {
+        let (mut app, _sent) = app(None);
+        app.cycle_distance(1);
+        assert_eq!(app.active_view().selected, None);
+        feed(&mut app, 1.0, "BLE,1,aabbcc112233,-50,127,0,1,,Near");
+        feed(&mut app, 1.0, "AP,20c047aabbcc,11,-65,WPA2,Home");
+        feed(&mut app, 1.0, "BLE,1,aabbcc112244,-95,127,0,1,,Far");
+        app.bluetooth_view.filter = Some("nothing".into());
+        let mut step = |delta| {
+            app.cycle_distance(delta);
+            app.active_view().selected.clone().unwrap()
+        };
+        assert_eq!(step(1), "aabbcc112233");
+        assert_eq!(step(1), "20c047aabbcc");
+        assert_eq!(step(1), "aabbcc112244");
+        assert_eq!(step(1), "aabbcc112233");
+        assert_eq!(step(-1), "aabbcc112244");
+        assert_eq!(app.bluetooth_view.filter, None);
     }
 
     #[test]
@@ -1442,7 +1605,105 @@ mod tests {
                 "WDEV,1,20c047aabbcc,-70,11,B,20c047aabbcc,1,100,50,1,1",
             );
         }
-        assert!((app.routers()[0].estimate.distance - 5.0).abs() < 0.01);
+        assert_near(&app.routers()[0].estimate, 5.0, 0.02);
+    }
+
+    #[test]
+    fn a_measured_router_shows_the_distance_that_was_entered() {
+        for meters in [2.0, 6.0, 18.0, 40.0] {
+            let (mut app, _sent) = app(Some(("Home".into(), String::new())));
+            app.router_distance = Some(meters);
+            for i in 0..40 {
+                let now = i as f64 * 0.5;
+                feed(&mut app, now, "AP,20c047aabbcc,11,-70,WPA2,Home");
+                feed(
+                    &mut app,
+                    now,
+                    "WDEV,1,20c047aabbcc,-70,11,B,20c047aabbcc,1,100,50,1,1",
+                );
+            }
+            assert_near(&app.routers()[0].estimate, meters, 0.03);
+        }
+    }
+
+    #[test]
+    fn the_last_health_report_is_kept_when_the_board_goes_silent() {
+        let (mut app, _sent) = app(None);
+        for second in 1..100 {
+            feed(&mut app, second as f64, "HEALTH,5000,53.3,power on,240,90000,80000,60000,300000,12,5000,10010,850,3,32,1,2,64,0,4,64,7");
+            app.refresh();
+        }
+        assert!(app.health.len() <= 61 && !app.has_temperature);
+        app.now = 500.0;
+        app.refresh();
+        assert_eq!(app.health.len(), 1);
+    }
+
+    #[test]
+    fn one_damaged_temperature_does_not_count_as_a_working_sensor() {
+        let (mut app, _sent) = app(None);
+        let mut report = |temperature: &str| {
+            let line = format!("HEALTH,5000,{temperature},power on,240,90000,80000,60000,300000,12,5000,10010,850,3,32,1,2,64,0,4,64,7");
+            feed(&mut app, 1.0, &line);
+            app.has_temperature
+        };
+        assert!(!["53.3", "53.3", "5.3", "53.3"]
+            .map(&mut report)
+            .contains(&true));
+        assert_eq!(
+            ["48.0", "48.5", "49.0", "53.3"].map(&mut report),
+            [false, false, true, true]
+        );
+        feed(&mut app, 2.0, "BOOT");
+        assert!(!app.has_temperature);
+    }
+
+    #[test]
+    fn cycling_keeps_its_place_when_an_address_rotates() {
+        let (mut app, _sent) = app(None);
+        let irk = [0x12; 16];
+        app.enroll(EnrolledDevice {
+            name: "Phone".into(),
+            irk,
+        });
+        let first = crate::irk::generate_rpa(&irk, [0, 1, 2]);
+        let second = crate::irk::generate_rpa(&irk, [0, 3, 4]);
+        feed(&mut app, 1.0, "BLE,1,aabbcc000001,-50,127,0,1,,A");
+        feed(&mut app, 1.0, &format!("BLE,1,{first},-60,127,1,1,,"));
+        feed(&mut app, 1.0, "BLE,1,aabbcc000003,-90,127,0,1,,C");
+        app.cycle_distance(1);
+        app.cycle_distance(1);
+        assert_eq!(app.bluetooth_view.selected.as_ref(), Some(&first));
+        for _ in 0..12 {
+            feed(&mut app, 2.0, &format!("BLE,1,{second},-30,127,1,1,,"));
+        }
+        assert_eq!(app.devices()[0].mac, second);
+        app.cycle_distance(1);
+        assert_eq!(app.bluetooth_view.selected.as_deref(), Some("aabbcc000003"));
+    }
+
+    #[test]
+    fn cycling_keeps_its_order_while_distances_change() {
+        let (mut app, _sent) = app(None);
+        feed(&mut app, 1.0, "BLE,1,aabbcc000001,-50,127,0,1,,A");
+        feed(&mut app, 1.0, "BLE,1,aabbcc000002,-60,127,0,1,,B");
+        feed(&mut app, 1.0, "BLE,1,aabbcc000003,-90,127,0,1,,C");
+        let selected = |app: &mut App| app.active_view().selected.clone().unwrap();
+        app.cycle_distance(1);
+        app.cycle_distance(1);
+        assert_eq!(selected(&mut app), "aabbcc000002");
+        for _ in 0..12 {
+            feed(&mut app, 2.0, "BLE,1,aabbcc000002,-30,127,0,1,,B");
+        }
+        assert_eq!(app.devices()[0].name, "B");
+        app.cycle_distance(1);
+        assert_eq!(selected(&mut app), "aabbcc000003");
+        feed(&mut app, 2.0, "BLE,1,aabbcc000004,-50,127,0,1,,D");
+        app.cycle_distance(1);
+        assert_eq!(selected(&mut app), "aabbcc000004");
+        app.now = 20.0;
+        app.cycle_distance(-1);
+        assert_eq!(selected(&mut app), "aabbcc000001");
     }
 
     #[test]
@@ -1461,7 +1722,7 @@ mod tests {
         app.switch_table();
         app.bluetooth_view.selected = Some("aabbcc112233".into());
         app.calibrate_selected();
-        assert!((app.devices["aabbcc112233"].estimate.distance - 0.9144).abs() < 0.01);
+        assert_near(&app.devices["aabbcc112233"].estimate, 0.9144, 0.15);
         assert_eq!(app.devices["aabbcc112244"].estimate.distance, before);
         assert_eq!(read_calibration(&folder), app.calibrated);
         std::fs::remove_dir_all(folder).unwrap();
@@ -1499,7 +1760,7 @@ mod tests {
         let device = &app.devices[&mac];
         assert_eq!(device.name, "Sensor");
         assert!(device.is_calibrated);
-        assert!((device.estimate.distance - CALIBRATION_FEET * METERS_PER_FOOT).abs() < 0.01);
+        assert_near(&device.estimate, CALIBRATION_FEET * METERS_PER_FOOT, 0.15);
     }
 
     #[test]

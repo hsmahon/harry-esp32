@@ -55,6 +55,10 @@ pub struct Smoother {
 }
 
 impl Smoother {
+    pub fn error(&self) -> f32 {
+        self.variance.sqrt()
+    }
+
     fn push(&mut self, now: f64, reading: f32) {
         if self.variance == 0.0 {
             (self.level, self.variance, self.time) = (reading, READING_VARIANCE, now);
@@ -90,12 +94,63 @@ pub struct Estimate {
     pub farthest: f32,
 }
 
-pub fn estimate(level: f32, level_at_1m: f32, path_loss: f32, error: f32) -> Estimate {
-    let at = |level: f32| distance(level, level_at_1m, path_loss);
-    Estimate {
-        distance: at(level),
-        nearest: at(level + error),
-        farthest: at(level - error),
+const PATH_LOSS_ERROR: f32 = 0.4;
+const TYPICAL_METERS: f32 = 4.0;
+const TYPICAL_SPREAD: f32 = 1.5;
+const MEASURED_SPREAD: f32 = 0.05;
+const NEAREST_METERS: f32 = 0.1;
+const FARTHEST_METERS: f32 = 100.0;
+const DISTANCE_STEPS: usize = 160;
+
+pub struct RangeModel {
+    pub level_at_1m: f32,
+    pub reference_error: f32,
+    pub path_loss: f32,
+    pub measured_distance: Option<f32>,
+}
+
+impl RangeModel {
+    pub fn estimate(&self, level: f32, level_error: f32) -> Estimate {
+        let (usual_meters, spread) = match self.measured_distance {
+            Some(meters) => (meters, MEASURED_SPREAD),
+            None => (TYPICAL_METERS, TYPICAL_SPREAD),
+        };
+        let step = (FARTHEST_METERS / NEAREST_METERS).ln() / (DISTANCE_STEPS - 1) as f32;
+        let log_meters = |i: f32| NEAREST_METERS.ln() + i * step;
+        let scores: Vec<f32> = (0..DISTANCE_STEPS)
+            .map(|i| {
+                let log_distance = log_meters(i as f32);
+                let decades = log_distance / std::f32::consts::LN_10;
+                let expected = self.level_at_1m - 10.0 * self.path_loss * decades;
+                let shadowing = 3.0 + 3.0 * decades.clamp(0.0, 1.0);
+                let variance = self.reference_error.powi(2)
+                    + level_error.powi(2)
+                    + shadowing.powi(2)
+                    + (10.0 * decades * PATH_LOSS_ERROR).powi(2);
+                let prior = (log_distance - usual_meters.ln()) / spread;
+                -0.5 * ((level - expected).powi(2) / variance + variance.ln() + prior.powi(2))
+            })
+            .collect();
+        let best = scores.iter().copied().fold(f32::MIN, f32::max);
+        let weights: Vec<f32> = scores.iter().map(|score| (score - best).exp()).collect();
+        let total: f32 = weights.iter().sum();
+        let quantile = |fraction: f32| {
+            let target = fraction * total;
+            let mut below = 0.0;
+            for (i, weight) in weights.iter().enumerate() {
+                if below + weight >= target {
+                    let part = (target - below) / weight;
+                    return log_meters(i as f32 + part - 0.5).exp();
+                }
+                below += weight;
+            }
+            FARTHEST_METERS
+        };
+        Estimate {
+            distance: quantile(0.5),
+            nearest: quantile(0.1),
+            farthest: quantile(0.9),
+        }
     }
 }
 
@@ -191,11 +246,87 @@ fn without_fades(values: &[f32]) -> (f32, f32) {
     )
 }
 
-pub fn distance(level: f32, level_at_1m: f32, path_loss: f32) -> f32 {
-    10f32.powf((level_at_1m - level) / (10.0 * path_loss))
+pub type Shape = [f32; SUBCARRIERS];
+
+fn shape(csi: &Csi) -> Shape {
+    let average = mean(
+        &measured_subcarriers()
+            .map(|k| csi.amplitudes[k])
+            .collect::<Vec<_>>(),
+    );
+    csi.amplitudes.map(|amplitude| amplitude / average.max(1.0))
 }
 
-type Shape = [f32; SUBCARRIERS];
+pub const WATERFALL_STEP: f64 = 0.25;
+const WATERFALL_ROWS: usize = 240;
+
+#[derive(Default)]
+pub struct Waterfall {
+    rows: VecDeque<Option<Shape>>,
+    step: u64,
+    sum: Option<Shape>,
+    count: f32,
+}
+
+impl Waterfall {
+    pub fn advance(&mut self, now: f64) {
+        let step = (now / WATERFALL_STEP) as u64;
+        let passed = step.saturating_sub(self.step) as usize;
+        self.step = step;
+        for _ in 0..passed.min(WATERFALL_ROWS) {
+            let count = std::mem::take(&mut self.count);
+            let row = self.sum.take().map(|sum| sum.map(|value| value / count));
+            self.rows.push_front(row);
+        }
+        self.rows.truncate(WATERFALL_ROWS);
+    }
+
+    pub fn push(&mut self, csi: &Csi) {
+        let sum = self.sum.get_or_insert([0.0; SUBCARRIERS]);
+        for (total, value) in sum.iter_mut().zip(shape(csi)) {
+            *total += value;
+        }
+        self.count += 1.0;
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self {
+            step: self.step,
+            ..Self::default()
+        };
+    }
+
+    pub fn has_data(&self) -> bool {
+        self.rows.iter().any(Option::is_some)
+    }
+
+    pub fn changes(&self, visible: usize) -> Vec<Option<Shape>> {
+        let usual: Shape = std::array::from_fn(|k| {
+            median(
+                &self
+                    .rows
+                    .iter()
+                    .flatten()
+                    .map(|row| row[k])
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let change = |row: &Shape| {
+            std::array::from_fn(|k| {
+                if usual[k] > 0.0 && row[k] > 0.0 {
+                    row[k] / usual[k] - 1.0
+                } else {
+                    f32::NAN
+                }
+            })
+        };
+        self.rows
+            .iter()
+            .take(visible)
+            .map(|row| row.as_ref().map(change))
+            .collect()
+    }
+}
 
 #[derive(Default)]
 pub struct MotionSensor {
@@ -212,13 +343,7 @@ impl MotionSensor {
         while self.frames.front().is_some_and(is_out_of_order) {
             self.frames.pop_front();
         }
-        let average = mean(
-            &measured_subcarriers()
-                .map(|k| csi.amplitudes[k])
-                .collect::<Vec<_>>(),
-        );
-        let shape = csi.amplitudes.map(|amplitude| amplitude / average.max(1.0));
-        self.frames.push_back((csi.ms, shape));
+        self.frames.push_back((csi.ms, shape(csi)));
     }
 
     pub fn score(&mut self, now: f64, sensitivity: u8) -> Option<u8> {
@@ -325,6 +450,40 @@ mod tests {
     }
 
     #[test]
+    fn waterfall_shows_changes_and_gaps_but_not_gain() {
+        let frame = |gain: f32, bump: f32| {
+            let mut amplitudes = [20.0 * gain; SUBCARRIERS];
+            amplitudes[10] *= bump;
+            amplitudes[1] = 0.0;
+            Csi {
+                ms: 0,
+                channel: 11,
+                rssi: -60,
+                noise_floor: -95,
+                amplitudes,
+                phases: [0.0; SUBCARRIERS],
+            }
+        };
+        let mut waterfall = Waterfall::default();
+        for step in 0..12 {
+            waterfall.advance(step as f64 * WATERFALL_STEP);
+            match step {
+                9 => {}
+                10 => waterfall.push(&frame(1.0, 1.5)),
+                _ => waterfall.push(&frame(1.0 + step as f32 / 10.0, 1.0)),
+            }
+        }
+        let rows = waterfall.changes(3);
+        assert!(rows[0].unwrap()[10] > 0.4);
+        assert!(rows[1].is_none());
+        let steady = rows[2].unwrap();
+        assert!(steady[1].is_nan());
+        assert!(steady[2..].iter().all(|change| change.abs() < 0.001));
+        waterfall.clear();
+        assert!(!waterfall.has_data());
+    }
+
+    #[test]
     fn rssi_filter_matches_python_dashboard() {
         let mut rssi = Rssi::default();
         for (i, value) in [-60, -61, -59, -80, -60, -58, -62, -60, -61, -59]
@@ -361,9 +520,60 @@ mod tests {
     }
 
     #[test]
-    fn distance_matches_python_dashboard() {
-        close(distance(-72.0, -59.0, 2.6), 3.162_278);
-        close(distance(-72.0, -38.0, 3.0), 13.593_564);
+    fn distance_ranges_widen_with_uncertainty() {
+        let model = |reference_error| RangeModel {
+            level_at_1m: -59.0,
+            reference_error,
+            path_loss: 2.6,
+            measured_distance: None,
+        };
+        let spread = |e: &Estimate| e.farthest / e.nearest;
+        let steady = model(5.0).estimate(-75.0, 1.0);
+        assert!(steady.nearest < steady.distance && steady.distance < steady.farthest);
+        assert!((3.5..4.8).contains(&steady.distance), "{}", steady.distance);
+        assert!(spread(&model(5.0).estimate(-75.0, 6.0)) > spread(&steady));
+        assert!(spread(&model(2.0).estimate(-75.0, 1.0)) < spread(&steady));
+        assert!(spread(&model(5.0).estimate(-59.0, 1.0)) < spread(&steady));
+        let mut previous = 0.0;
+        for level in (-110..-30).rev() {
+            let distance = model(5.0).estimate(level as f32, 2.0).distance;
+            assert!(distance > previous && distance < FARTHEST_METERS);
+            previous = distance;
+        }
+    }
+
+    #[test]
+    fn distance_range_holds_the_truth_about_80_percent_of_the_time() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut normal = |error: f32| {
+            let (a, b): (f32, f32) = (rng.gen_range(1e-6..1.0), rng.gen());
+            error * (-2.0 * a.ln()).sqrt() * (std::f32::consts::TAU * b).cos()
+        };
+        let model = RangeModel {
+            level_at_1m: -59.0,
+            reference_error: 5.0,
+            path_loss: 2.6,
+            measured_distance: None,
+        };
+        let (mut inside, mut trials) = (0, 0);
+        while trials < 4000 {
+            let log_distance = TYPICAL_METERS.ln() + normal(TYPICAL_SPREAD);
+            let truth = log_distance.exp();
+            if !(NEAREST_METERS..FARTHEST_METERS).contains(&truth) {
+                continue;
+            }
+            let decades = truth.log10();
+            let path_loss = 2.6 + normal(PATH_LOSS_ERROR);
+            let shadowing = 3.0 + 3.0 * decades.clamp(0.0, 1.0);
+            let level =
+                -59.0 - 10.0 * path_loss * decades + normal(5.0) + normal(shadowing) + normal(2.0);
+            let estimate = model.estimate(level, 2.0);
+            inside += (estimate.nearest..=estimate.farthest).contains(&truth) as u32;
+            trials += 1;
+        }
+        let share = inside as f32 / trials as f32;
+        assert!((0.77..0.83).contains(&share), "{share}");
     }
 
     fn frame(ms: u32, gain: f32, tilt: f32) -> Csi {

@@ -164,6 +164,14 @@ fn on_inspection_key(app: &mut App, key: KeyCode) {
 
 fn on_key(app: &mut App, key: KeyCode) {
     match key {
+        KeyCode::Char('v') => app.show_signals = !app.show_signals,
+        KeyCode::Char('s') => app.scan(),
+        KeyCode::Char(']') => app.change_sensitivity(1),
+        KeyCode::Char('[') => app.change_sensitivity(-1),
+        KeyCode::Char('+' | '=') => app.change_rate(5),
+        KeyCode::Char('-') => app.change_rate(-5),
+        KeyCode::Esc => app.show_signals = false,
+        _ if app.show_signals => {}
         KeyCode::Enter => app.inspect(),
         KeyCode::Tab => app.switch_table(),
         KeyCode::Char('1') => app.active_view().sort_by(SortKey::Name),
@@ -173,12 +181,9 @@ fn on_key(app: &mut App, key: KeyCode) {
         KeyCode::Char('f') => app.next_filter(),
         KeyCode::Down => app.select(1),
         KeyCode::Up => app.select(-1),
-        KeyCode::Char('s') => app.scan(),
+        KeyCode::Right => app.cycle_distance(1),
+        KeyCode::Left => app.cycle_distance(-1),
         KeyCode::Char('c') => app.calibrate_selected(),
-        KeyCode::Char(']') => app.change_sensitivity(1),
-        KeyCode::Char('[') => app.change_sensitivity(-1),
-        KeyCode::Char('+' | '=') => app.change_rate(5),
-        KeyCode::Char('-') => app.change_rate(-5),
         _ => {}
     }
 }

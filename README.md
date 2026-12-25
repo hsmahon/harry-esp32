@@ -85,6 +85,17 @@ Other ways to start it:
 
 Make the window as big as you can. Some charts only appear when there's room.
 
+## See the raw signal and the board's health
+
+Press `v` to switch to a second page, and `v` again to go back.
+
+- **CSI Waterfall:** each row is a quarter of a second and each column is one slice of the Wi-Fi signal. Dark means nothing changed. Movement shows up as bands of color. It only works when the board has joined your Wi-Fi.
+- **Firmware Health:** the board's temperature, memory, uptime, timing and any data it had to throw away.
+
+The temperature is the chip's own, not the room's. The sensor isn't calibrated, so the number can be far off. Use it to see whether the chip is warming up or cooling down. Some ESP32 chips have no working sensor, and the app says so.
+
+If you set up your board before this page existed, run `pio run -t upload` again to get the health readings.
+
 ## Enroll your own Bluetooth LE devices
 
 If a device uses resolvable private addresses (RPAs), you can enroll its
@@ -118,9 +129,15 @@ and inspect **Mock enrolled phone** in the Bluetooth list.
 
 ## How accurate are the distances?
 
-They're educated guesses. The app judges distance by how strong a signal is, and walls, furniture and people all weaken signals. That's why each distance comes with a "Likely" range.
+They're educated guesses. The app judges distance by how strong a signal is, and walls, furniture and people all weaken signals.
+
+So each device gets a best guess (the dot) and a "Likely" range (the bar). If the app's assumptions fit your home, the real distance falls inside the range about 8 times out of 10. The range is wider for unfamiliar devices, new devices and devices farther away, and narrower once you calibrate.
 
 Distances are measured **from the board, not from you**.
+
+One board can't tell **which direction** a device is in, so the app doesn't guess.
+
+Press `←` or `→` to step through every device from nearest to farthest. Then press `Enter` to look closer.
 
 To improve them:
 
