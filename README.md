@@ -89,7 +89,7 @@ Make the window as big as you can. Some charts only appear when there's room.
 
 Press `v` to switch to a second page, and `v` again to go back.
 
-**Wi-Fi focus:** press `b` to pause Bluetooth, which gives the smoothest waterfall and about 40% more Wi-Fi readings. Bluetooth distances and tracker alerts stop until you press `b` again.
+**Wi-Fi focus:** press `b` to pause Bluetooth, which gives the smoothest waterfall and about 40% more Wi-Fi readings. Bluetooth distances and tracker alerts stop until you press `b` again. After a pause of more than a minute, tracker alerts start their 10 minutes over.
 
 - **CSI Waterfall:** each row is a quarter of a second and each column is one slice of the Wi-Fi signal. Dark means nothing changed. Movement shows up as bands of color. It only works when the board has joined your Wi-Fi.
 - **Firmware Health:** the board's temperature, memory, processor load, uptime, timing and any data it had to throw away.

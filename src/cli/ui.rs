@@ -31,7 +31,7 @@ const WEAKER: [u8; 6] = [233, 17, 18, 20, 27, 45];
 const STRONGER: [u8; 6] = [233, 52, 88, 160, 208, 226];
 const CHANGE_PER_COLOR: f32 = 0.06;
 const LOW_MEMORY: u32 = 20_000;
-const BUSY_PERCENT: u32 = 85;
+const BUSY_PERCENT: u32 = 92;
 
 pub fn draw(frame: &mut Frame, app: &App) {
     if app.show_signals {
@@ -171,7 +171,7 @@ fn rate_limit(workload: Option<&Workload>) -> &'static str {
 
 fn core_load(workload: &Workload) -> Line<'static> {
     let [radio, app] = workload.core_percent;
-    warn_if(format!("{radio}% · {app}%"), radio.max(app) >= BUSY_PERCENT)
+    warn_if(format!("{radio}% · {app}%"), radio.max(app) > BUSY_PERCENT)
 }
 
 fn missing_temperature(app: &App) -> &'static str {
@@ -1595,12 +1595,18 @@ fn draw_inspection(frame: &mut Frame, app: &App, inspection: &Inspection) {
     );
 }
 
-fn notice<'a>(app: &App, usual: Vec<Span<'a>>) -> Line<'a> {
+fn notice<'a>(app: &'a App, usual: Vec<Span<'a>>) -> Line<'a> {
     let alerts = app.tracker_alerts();
     let Some(nearest) = alerts.first() else {
         if app.bluetooth_paused {
-            let text = " WI-FI FOCUS: Bluetooth is paused, with its distances and tracker alerts · b resume ";
-            return text.black().on_yellow().bold().into();
+            return Line::from(vec![
+                " WI-FI FOCUS · Bluetooth paused · b resume "
+                    .black()
+                    .on_yellow()
+                    .bold(),
+                "  ".into(),
+                app.notice.as_str().cyan(),
+            ]);
         }
         return usual.into();
     };

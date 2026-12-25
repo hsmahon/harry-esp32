@@ -38,6 +38,7 @@ const MAX_RATE: u16 = 500;
 const TRACKER_STAY: f64 = 600.0;
 const TRACKER_GRACE: f64 = 60.0;
 const FOCUS_RECOVERY: f64 = 20.0;
+const FOCUS_REPLY: f64 = 5.0;
 const OLD_FIRMWARE_RATE: u32 = 100;
 pub const DEFAULT_SENSITIVITY: u8 = 5;
 const DATA_TIMEOUT: f64 = 3.0;
@@ -369,6 +370,7 @@ pub struct App {
     pub show_signals: bool,
     wants_focus: bool,
     pub bluetooth_paused: bool,
+    focus_asked: Option<f64>,
     focus_ended: f64,
     pub energy: VecDeque<f32>,
     pub adverts: VecDeque<f64>,
@@ -430,6 +432,7 @@ impl App {
             show_signals: false,
             wants_focus: false,
             bluetooth_paused: false,
+            focus_asked: None,
             focus_ended: f64::MIN,
             energy: VecDeque::new(),
             adverts: VecDeque::new(),
@@ -473,7 +476,8 @@ impl App {
     }
 
     pub fn toggle_focus(&mut self) {
-        self.wants_focus = !self.bluetooth_paused;
+        self.wants_focus = !self.wants_focus;
+        self.focus_asked = Some(self.now);
         self.notice = if self.wants_focus {
             "Asking the board to pause Bluetooth"
         } else {
@@ -527,6 +531,9 @@ impl App {
                 self.health.clear();
                 self.has_temperature = false;
                 self.unreadable_lines = 0;
+                if self.bluetooth_paused {
+                    self.focus_ended = self.now;
+                }
                 self.bluetooth_paused = false;
                 self.configure_board();
             }
@@ -552,9 +559,14 @@ impl App {
                 self.notice = "Listening without joining a network".into();
             }
             Message::Bluetooth { is_paused } => {
+                if is_paused == self.wants_focus {
+                    self.focus_asked = None;
+                }
                 if self.bluetooth_paused && !is_paused {
                     self.focus_ended = self.now;
                     self.notice = "Bluetooth is listening again".into();
+                } else if !self.bluetooth_paused && is_paused {
+                    self.notice = "Bluetooth distances and tracker alerts are off".into();
                 }
                 self.bluetooth_paused = is_paused;
             }
@@ -810,6 +822,14 @@ impl App {
 
     fn refresh(&mut self) {
         let now = self.now;
+        if self
+            .focus_asked
+            .take_if(|asked| now - *asked > FOCUS_REPLY)
+            .is_some()
+        {
+            self.wants_focus = self.bluetooth_paused;
+            self.notice = "The board didn't answer. It may need: pio run -t upload".into();
+        }
         for device in self.devices.values_mut() {
             device.forget_silent_tracker(now, self.bluetooth_resumed);
         }
@@ -1493,6 +1513,29 @@ mod tests {
         assert_eq!(app.arrivals(), 0);
         feed(&mut app, 125.0, "BLE,1,aabbcc112255,-90,127,1,1,004c,");
         assert_eq!(app.arrivals(), 1);
+        feed(&mut app, 126.0, "EVENT,BLUETOOTH,OFF");
+        feed(&mut app, 127.0, "BOOT");
+        assert_eq!(app.arrivals(), 0);
+    }
+
+    #[test]
+    fn wifi_focus_can_be_cancelled_and_gives_up_on_old_firmware() {
+        let (mut app, sent) = app(None);
+        app.toggle_focus();
+        app.toggle_focus();
+        assert_eq!(sent.try_iter().last().unwrap(), "BLE ON");
+        app.toggle_focus();
+        app.now = 4.0;
+        app.refresh();
+        assert!(app.wants_focus);
+        app.now = 6.0;
+        app.refresh();
+        assert!(!app.wants_focus && app.notice.contains("pio run"));
+        app.toggle_focus();
+        feed(&mut app, 7.0, "EVENT,BLUETOOTH,OFF");
+        app.now = 20.0;
+        app.refresh();
+        assert!(app.wants_focus && app.bluetooth_paused);
     }
 
     #[test]

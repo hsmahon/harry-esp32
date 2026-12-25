@@ -611,7 +611,10 @@ static void pause_bluetooth(bool pause) {
   GattLock lock;
   if (pause != bluetooth_paused) {
     bluetooth_paused = pause;
-    if (pause) {
+    if (pause && gatt.busy) {
+      esp_ble_gap_disconnect(gatt.mac);
+      finish_gatt("Bluetooth was paused");
+    } else if (pause) {
       esp_ble_gap_stop_scanning();
     } else if (!gatt.busy) {
       resume_scanning();
@@ -1225,8 +1228,10 @@ static void handle_command(const String& command) {
   } else if (command.startsWith("INSPECT WIFI ")) {
     inspect_wifi(command.substring(13, 25), command.endsWith(" router"));
   } else if (command == "BLE ON" || command == "BLE OFF") {
+    const bool resumes = bluetooth_paused && command == "BLE ON";
     pause_bluetooth(command == "BLE OFF");
     governor.change_wanted(wanted_rate_hz);
+    if (resumes && rate_hz > START_RATE_HZ) rate_hz = START_RATE_HZ;
   } else if (command == "SCAN") {
     governor.paused = true;
     scan_routers();
