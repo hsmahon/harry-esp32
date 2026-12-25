@@ -29,6 +29,7 @@ const CSI_HISTORY: f64 = 5.0;
 const HEALTH_HISTORY: f64 = 60.0;
 const SERIAL_WINDOW: f64 = 5.0;
 const STUCK_TEMPERATURE: f32 = 53.3;
+pub const TEMPERATURE_CHECKS: usize = 3;
 const CYCLE_PAUSE: f64 = 5.0;
 pub const DEFAULT_SENSITIVITY: u8 = 5;
 const DATA_TIMEOUT: f64 = 3.0;
@@ -447,6 +448,7 @@ impl App {
                 }
                 self.notice = "ESP32 started".into();
                 self.health.clear();
+                self.has_temperature = false;
                 self.unreadable_lines = 0;
                 self.configure_board();
             }
@@ -484,8 +486,12 @@ impl App {
                 self.live.push_back((self.now, live));
             }
             Message::Health(health) => {
-                self.has_temperature |= (health.temperature - STUCK_TEMPERATURE).abs() >= 0.05;
                 self.health.push_back((self.now, health));
+                let recent = self.health.iter().rev().take(TEMPERATURE_CHECKS);
+                self.has_temperature |= self.health.len() >= TEMPERATURE_CHECKS
+                    && recent
+                        .into_iter()
+                        .all(|(_, h)| (h.temperature - STUCK_TEMPERATURE).abs() >= 0.05);
             }
             Message::Csi(csi) => {
                 self.waterfall.push(&csi);
@@ -914,6 +920,12 @@ impl App {
             .any(|(table, mac)| (*table, Some(mac)) == (current.0, current.1.as_ref()))
         {
             all = nearest;
+        } else {
+            for device in nearest {
+                if !all.contains(&device) {
+                    all.push(device);
+                }
+            }
         }
         if all.is_empty() {
             return;
@@ -1494,6 +1506,25 @@ mod tests {
     }
 
     #[test]
+    fn one_damaged_temperature_does_not_count_as_a_working_sensor() {
+        let (mut app, _sent) = app(None);
+        let mut report = |temperature: &str| {
+            let line = format!("HEALTH,5000,{temperature},power on,240,90000,80000,60000,300000,12,5000,10010,850,3,32,1,2,64,0,4,64,7");
+            feed(&mut app, 1.0, &line);
+            app.has_temperature
+        };
+        assert!(!["53.3", "53.3", "5.3", "53.3"]
+            .map(&mut report)
+            .contains(&true));
+        assert_eq!(
+            ["48.0", "48.5", "49.0", "53.3"].map(&mut report),
+            [false, false, true, true]
+        );
+        feed(&mut app, 2.0, "BOOT");
+        assert!(!app.has_temperature);
+    }
+
+    #[test]
     fn cycling_keeps_its_order_while_distances_change() {
         let (mut app, _sent) = app(None);
         feed(&mut app, 1.0, "BLE,1,aabbcc000001,-50,127,0,1,,A");
@@ -1509,9 +1540,12 @@ mod tests {
         assert_eq!(app.devices()[0].name, "B");
         app.cycle_distance(1);
         assert_eq!(selected(&mut app), "aabbcc000003");
-        app.now = 20.0;
+        feed(&mut app, 2.0, "BLE,1,aabbcc000004,-50,127,0,1,,D");
         app.cycle_distance(1);
-        assert_eq!(selected(&mut app), "aabbcc000002");
+        assert_eq!(selected(&mut app), "aabbcc000004");
+        app.now = 20.0;
+        app.cycle_distance(-1);
+        assert_eq!(selected(&mut app), "aabbcc000001");
     }
 
     #[test]

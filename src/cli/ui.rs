@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use crate::app::{
     ActiveTable, App, Inspection, Status, Zone, DEVICE_TIMEOUT, METERS_PER_FOOT, MOTION_THRESHOLD,
-    PRESENCE_HOLD, ROOM_FEET, SMALL_THRESHOLD, TRAFFIC_HISTORY,
+    PRESENCE_HOLD, ROOM_FEET, SMALL_THRESHOLD, TEMPERATURE_CHECKS, TRAFFIC_HISTORY,
 };
 use crate::protocol::{active_subcarriers, is_guard, Health, Queue, SUBCARRIERS};
 use crate::services;
@@ -145,6 +145,14 @@ fn warn_if(text: String, is_bad: bool) -> Line<'static> {
     }
 }
 
+fn missing_temperature(app: &App) -> &'static str {
+    if app.health.len() < TEMPERATURE_CHECKS {
+        "checking"
+    } else {
+        "no working sensor"
+    }
+}
+
 fn draw_health_summary(frame: &mut Frame, area: Rect, app: &App) {
     let title = "ESP32 Health · v for more";
     let (Some((_, first)), Some((time, health))) = (app.health.front(), app.health.back()) else {
@@ -162,7 +170,7 @@ fn draw_health_summary(frame: &mut Frame, area: Rect, app: &App) {
         let celsius = health.temperature;
         format!("~{celsius:.0}°C · {:.0}°F", celsius * 1.8 + 32.0).into()
     } else {
-        "no sensor".dim().into()
+        missing_temperature(app).dim().into()
     };
     let pairs = vec![
         ("Chip temp", temperature),
@@ -208,7 +216,7 @@ fn draw_health(frame: &mut Frame, area: Rect, app: &App) {
     let is_stuck = !app.has_temperature;
     let celsius = health.temperature;
     let temperature = if is_stuck {
-        "no working sensor".dim().into()
+        missing_temperature(app).dim().into()
     } else {
         format!(
             "~{celsius:.0}°C · {:.0}°F, uncalibrated",
@@ -1596,7 +1604,7 @@ mod tests {
             terminal.backend().to_string()
         };
         assert!(render(&app, 190, 56).contains("No health reports yet"));
-        for _ in 0..25 {
+        for _ in 0..35 {
             std::thread::sleep(Duration::from_millis(100));
             app.update();
         }
