@@ -1620,7 +1620,11 @@ fn tags(app: &App) -> Vec<Span<'static>> {
         tags.push(text.black().on_cyan().bold());
     }
     if app.bluetooth_paused {
-        let text = " WI-FI FOCUS · Bluetooth paused · b resume ";
+        let text = if app.replay.is_some() {
+            " Bluetooth paused "
+        } else {
+            " WI-FI FOCUS · Bluetooth paused · b resume "
+        };
         tags.push(text.black().on_yellow().bold());
     }
     tags
@@ -1655,7 +1659,7 @@ fn notice<'a>(app: &'a App, usual: Vec<Span<'a>>) -> Line<'a> {
         .on_red()
         .bold(),
     );
-    tags.into_iter().chain(alert).collect()
+    alert.into_iter().chain(tags).collect()
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App, show_radar: bool, show_side: bool) {

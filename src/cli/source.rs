@@ -2,11 +2,10 @@ use rand::Rng;
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::frame::{Packet, Splitter};
 use crate::irk::generate_rpa;
-use crate::recording::Recording;
 
 pub const BAUD: u32 = 921_600;
 pub const MOCK_IRK: [u8; 16] = [0x42; 16];
@@ -59,23 +58,11 @@ pub fn serial(port: &str) -> io::Result<Source> {
     })
 }
 
-pub fn recorded(name: &str, recording: Recording, speed: f64) -> Source {
-    let (line_tx, lines) = channel();
-    let (commands, _) = channel();
-    thread::spawn(move || {
-        let started = Instant::now();
-        for (time, packet) in recording {
-            let due = Duration::from_secs_f64(time / speed);
-            thread::sleep(due.saturating_sub(started.elapsed()));
-            if line_tx.send(packet).is_err() {
-                break;
-            }
-        }
-    });
+pub fn silent(name: &str) -> Source {
     Source {
         name: name.into(),
-        lines,
-        commands,
+        lines: channel().1,
+        commands: channel().0,
     }
 }
 

@@ -9,7 +9,7 @@ use crate::irk::{read_irks, EnrolledDevice, IrkRegistry};
 use crate::protocol::{
     read, Advert, Csi, Finding, Health, Live, Message, Reading, ScannedRouter, Sender, WifiFrame,
 };
-use crate::recording::{Recorder, LABELS};
+use crate::recording::{Recorder, Replay, LABELS, STEP};
 use crate::services;
 use crate::signal::{self, Estimate, MotionSensor, RangeModel, Rssi, Waterfall};
 use crate::source::Source;
@@ -334,11 +334,6 @@ pub struct Inspection {
     pub scroll: Cell<u16>,
 }
 
-pub struct Replay {
-    pub speed: f64,
-    pub length: f64,
-}
-
 pub struct App {
     source: Source,
     calibrated: HashMap<String, f32>,
@@ -476,7 +471,7 @@ impl App {
     fn configure_board(&self) {
         self.send(format!("RATE {}", self.rate_hz));
         self.send_focus();
-        self.scan();
+        self.send("SCAN".into());
         self.send(match &self.wifi {
             Some((ssid, password)) => format!("WIFI\t{ssid}\t{password}"),
             None => "PASSIVE".into(),
@@ -489,8 +484,7 @@ impl App {
     }
 
     pub fn toggle_focus(&mut self) {
-        if self.replay.is_some() {
-            self.notice = "This is a recording, so Bluetooth cannot be paused".into();
+        if self.is_replay() {
             return;
         }
         self.wants_focus = !self.wants_focus;
@@ -504,11 +498,16 @@ impl App {
         self.send_focus();
     }
 
-    pub fn scan(&self) {
-        self.send("SCAN".into());
+    pub fn scan(&mut self) {
+        if !self.is_replay() {
+            self.send("SCAN".into());
+        }
     }
 
     pub fn change_rate(&mut self, delta: i16) {
+        if self.is_replay() {
+            return;
+        }
         self.rate_hz = self
             .rate_hz
             .saturating_add_signed(delta)
@@ -522,9 +521,21 @@ impl App {
     }
 
     pub fn update(&mut self) {
-        let speed = self.replay.as_ref().map_or(1.0, |replay| replay.speed);
+        let elapsed = self.started.elapsed().as_secs_f64();
+        if let Some(mut replay) = self.replay.take() {
+            let mut steps = Vec::new();
+            while replay.now + STEP <= elapsed * replay.speed {
+                let packets = replay.next_step();
+                steps.push((replay.now, packets));
+            }
+            self.replay = Some(replay);
+            steps
+                .into_iter()
+                .for_each(|(now, packets)| self.step(now, packets));
+            return;
+        }
         let packets = self.source.lines.try_iter().collect();
-        self.step(self.started.elapsed().as_secs_f64() * speed, packets);
+        self.step(elapsed, packets);
     }
 
     pub fn step(&mut self, now: f64, packets: Vec<Packet>) {
@@ -550,6 +561,7 @@ impl App {
         if let Err(error) = recorder.write(self.now, packet) {
             self.notice = format!("Recording stopped: {error}");
             self.recorder = None;
+            self.label = None;
         }
     }
 
@@ -562,8 +574,7 @@ impl App {
             };
             return;
         }
-        if self.replay.is_some() {
-            self.notice = "This is already a recording".into();
+        if self.is_replay() {
             return;
         }
         match Recorder::create(&self.data_dir, self.now) {
@@ -580,9 +591,14 @@ impl App {
 
     fn known_state(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        if let (Some(ip), Some(ssid)) = (&self.ip, self.ssid()) {
-            lines.push(format!("EVENT,CONNECTED,{ip},{ssid}"));
-        }
+        let ssid = self.ssid().unwrap_or_default();
+        lines.extend(match (self.link.as_str(), &self.ip) {
+            ("connected", Some(ip)) => Some(format!("EVENT,CONNECTED,{ip},{ssid}")),
+            ("connecting", _) => Some(format!("EVENT,CONNECTING,{ssid}")),
+            ("disconnected", _) => Some("EVENT,FAILED,not connected".into()),
+            ("passive", _) => Some("EVENT,PASSIVE".into()),
+            _ => None,
+        });
         if self.bluetooth_paused {
             lines.push("EVENT,BLUETOOTH,OFF".into());
         }
@@ -596,7 +612,17 @@ impl App {
         lines
     }
 
+    fn is_replay(&mut self) -> bool {
+        if self.replay.is_some() {
+            self.notice = "That key only works with a live board".into();
+        }
+        self.replay.is_some()
+    }
+
     pub fn next_label(&mut self) {
+        if self.is_replay() {
+            return;
+        }
         if self.recorder.is_none() {
             self.notice = "Press r to start recording first".into();
             return;
@@ -783,6 +809,9 @@ impl App {
     }
 
     pub fn calibrate_selected(&mut self) {
+        if self.is_replay() {
+            return;
+        }
         self.notice = self.calibrate().unwrap_or_else(|problem| problem);
     }
 
@@ -2109,6 +2138,39 @@ mod tests {
     }
 
     #[test]
+    fn fast_replays_reach_the_same_result_as_slow_ones() {
+        let packets: crate::recording::Packets = (0..500)
+            .map(|i| {
+                let iq = "0120".repeat(64);
+                let line = format!("CSI,{},11,-60,-95,0,{iq}", i * 20);
+                (i as f64 * 0.02, line.into())
+            })
+            .collect();
+        let play = |speed: f64| {
+            let (mut app, _sent) = app(None);
+            app.replay = Some(Replay::new(packets.clone(), speed));
+            app.started = Instant::now() - std::time::Duration::from_secs_f64(9.0 / speed);
+            app.update();
+            let blank = app
+                .waterfall
+                .changes(30)
+                .iter()
+                .filter(|r| r.is_none())
+                .count();
+            (app.presence.csi, blank, (app.now - 9.0).abs() < 1.0)
+        };
+        assert_eq!(play(1.0), play(20.0));
+        assert_eq!(play(20.0).1, 0);
+    }
+
+    #[test]
+    fn passive_recordings_start_passive() {
+        let (mut app, _sent) = app(None);
+        feed(&mut app, 1.0, "EVENT,PASSIVE");
+        assert_eq!(app.known_state(), ["EVENT,PASSIVE"]);
+    }
+
+    #[test]
     fn a_replayed_recording_shows_the_same_state() {
         let folder = std::env::temp_dir().join(format!("espresense-replay-{}", std::process::id()));
         let (mut live, _sent) = app(Some(("Home".into(), "secret".into())));
@@ -2132,11 +2194,9 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert!(!bytes.windows(6).any(|part| part == b"secret"));
         let (mut replayed, _sent) = app(None);
-        replayed.replay = Some(Replay {
-            speed: 1.0,
-            length: crate::recording::length(&recording),
-        });
-        for (time, packet) in recording {
+        replayed.data_dir = folder.clone();
+        replayed.replay = Some(Replay::new(recording.packets.clone(), 1.0));
+        for (time, packet) in recording.packets {
             replayed.step(time, vec![packet]);
         }
         assert_eq!(replayed.ssid(), Some("Home"));
@@ -2146,6 +2206,12 @@ mod tests {
         assert!((distance(&live) - distance(&replayed)).abs() < 0.01);
         replayed.toggle_recording();
         assert!(replayed.recorder.is_none());
+        replayed.switch_table();
+        replayed.bluetooth_view.selected = Some("aabbcc112233".into());
+        replayed.calibrate_selected();
+        replayed.change_rate(20);
+        assert!(replayed.calibrated.is_empty() && !folder.join(CALIBRATION_FILE).exists());
+        assert_eq!(replayed.rate_hz, DEFAULT_RATE);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

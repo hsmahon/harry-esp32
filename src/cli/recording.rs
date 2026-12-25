@@ -1,17 +1,19 @@
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::app::{App, Status, MOTION_THRESHOLD, SMALL_THRESHOLD};
+use crate::app::{App, Status};
 use crate::frame::Packet;
 use crate::signal::median;
 
 const HEADER: &[u8] = b"ESPRESENSE RECORDING 1\n";
 const FOLDER: &str = "recordings";
 pub const LABELS: [&str; 3] = ["empty", "still", "moving"];
-const STEP: f64 = 0.08;
+pub const STEP: f64 = 0.08;
 const TRIM_SECONDS: f64 = 10.0;
+const LONGEST_GAP: f64 = 86_400.0;
 
 pub struct Recorder {
     file: BufWriter<File>,
@@ -74,44 +76,95 @@ impl Recorder {
     }
 }
 
-pub type Recording = Vec<(f64, Packet)>;
+pub type Packets = VecDeque<(f64, Packet)>;
+
+pub struct Recording {
+    pub packets: Packets,
+    pub is_cut_short: bool,
+}
 
 pub fn load(path: &Path) -> io::Result<Recording> {
     let mut file = BufReader::new(File::open(path)?);
     let invalid = |reason: &str| io::Error::new(ErrorKind::InvalidData, reason);
     let mut header = [0; HEADER.len()];
-    if file.read_exact(&mut header).is_err() || header != HEADER {
+    if !fill(&mut file, &mut header)? || header != HEADER {
         return Err(invalid("this isn't an espresense recording"));
     }
-    let mut recording = Vec::new();
-    let mut head = [0; 7];
-    while file.read_exact(&mut head).is_ok() {
-        let [a, b, c, d, kind, low, high] = head;
-        let mut body = vec![0; u16::from_le_bytes([low, high]) as usize];
-        if file.read_exact(&mut body).is_err() {
+    let mut packets = Packets::new();
+    let mut is_cut_short = false;
+    let mut last = 0.0;
+    while !file.fill_buf()?.is_empty() {
+        let mut head = [0; 7];
+        let mut body = Vec::new();
+        let is_complete = fill(&mut file, &mut head)? && {
+            body.resize(u16::from_le_bytes([head[5], head[6]]) as usize, 0);
+            fill(&mut file, &mut body)?
+        };
+        if !is_complete {
+            is_cut_short = true;
             break;
         }
         let text = |body| String::from_utf8(body).map_err(|_| invalid("the recording is damaged"));
-        let packet = match kind {
+        let packet = match head[4] {
             0 => Packet::Text(text(body)?),
             1 => Packet::Frame(body),
             2 => Packet::Label(text(body)?),
             _ => return Err(invalid("the recording is damaged")),
         };
-        recording.push((u32::from_le_bytes([a, b, c, d]) as f64 / 1000.0, packet));
+        let time = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as f64 / 1000.0;
+        if !(last..=last + LONGEST_GAP).contains(&time) {
+            return Err(invalid("the recording is damaged"));
+        }
+        last = time;
+        packets.push_back((time, packet));
     }
-    if recording.is_empty() {
+    if packets.is_empty() {
         return Err(invalid("the recording is empty"));
     }
-    Ok(recording)
+    Ok(Recording {
+        packets,
+        is_cut_short,
+    })
 }
 
-pub fn length(recording: &Recording) -> f64 {
-    recording.last().map_or(0.0, |(time, _)| *time)
+fn fill(file: &mut impl Read, buffer: &mut [u8]) -> io::Result<bool> {
+    match file.read_exact(buffer) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub struct Replay {
+    packets: Packets,
+    pub speed: f64,
+    pub length: f64,
+    pub now: f64,
+}
+
+impl Replay {
+    pub fn new(packets: Packets, speed: f64) -> Self {
+        Self {
+            length: packets.back().map_or(0.0, |(time, _)| *time),
+            packets,
+            speed,
+            now: 0.0,
+        }
+    }
+
+    pub fn next_step(&mut self) -> Vec<Packet> {
+        self.now += STEP;
+        let ready = self.packets.partition_point(|(time, _)| *time <= self.now);
+        self.packets
+            .drain(..ready)
+            .map(|(_, packet)| packet)
+            .collect()
+    }
 }
 
 struct Sample {
     time: f64,
+    status: Status,
     score: f32,
     csi: f32,
 }
@@ -126,28 +179,25 @@ pub struct Row {
     pub csi: f32,
 }
 
-pub fn measure(app: &mut App, recording: Recording) -> Vec<Row> {
-    let end = length(&recording);
-    let mut packets = recording.into_iter().peekable();
+pub fn measure(app: &mut App, mut replay: Replay) -> Vec<Row> {
+    let end = replay.length;
     let mut segments: Vec<(String, f64, Vec<Sample>)> = vec![("no label".into(), 0.0, Vec::new())];
-    let mut now = 0.0;
-    while now <= end + STEP {
-        let mut batch = Vec::new();
-        while let Some((time, packet)) = packets.next_if(|(time, _)| *time <= now) {
-            if let Packet::Label(label) = &packet {
-                segments.push((label.clone(), time, Vec::new()));
+    while replay.now <= end {
+        let packets = replay.next_step();
+        for packet in &packets {
+            if let Packet::Label(label) = packet {
+                segments.push((label.clone(), replay.now, Vec::new()));
             }
-            batch.push(packet);
         }
-        app.step(now, batch);
+        app.step(replay.now, packets);
         if app.presence.status != Status::Waiting {
             segments.last_mut().unwrap().2.push(Sample {
-                time: now,
+                time: replay.now,
+                status: app.presence.status,
                 score: app.presence.fused as f32,
                 csi: app.csi_per_second() as f32,
             });
         }
-        now += STEP;
     }
     let ends: Vec<f64> = segments
         .iter()
@@ -169,16 +219,16 @@ pub fn measure(app: &mut App, recording: Recording) -> Vec<Row> {
         .filter(|(_, samples)| !samples.is_empty())
         .map(|(label, samples)| {
             let count = samples.len() as f32;
-            let percent = |from: u8, to: u8| {
-                let inside = |s: &&Sample| (from as f32..to as f32).contains(&s.score);
-                100.0 * samples.iter().filter(inside).count() as f32 / count
+            let percent = |statuses: &[Status]| {
+                let matching = samples.iter().filter(|s| statuses.contains(&s.status));
+                100.0 * matching.count() as f32 / count
             };
             Row {
                 label,
                 seconds: samples.len() as f64 * STEP,
-                moving: percent(MOTION_THRESHOLD, u8::MAX),
-                small: percent(SMALL_THRESHOLD, MOTION_THRESHOLD),
-                still: percent(0, SMALL_THRESHOLD),
+                moving: percent(&[Status::Motion]),
+                small: percent(&[Status::Small]),
+                still: percent(&[Status::Present, Status::Quiet]),
                 score: median(&samples.iter().map(|s| s.score).collect::<Vec<_>>()),
                 csi: samples.iter().map(|s| s.csi).sum::<f32>() / count,
             }
@@ -186,7 +236,7 @@ pub fn measure(app: &mut App, recording: Recording) -> Vec<Row> {
         .collect()
 }
 
-pub fn report(rows: &[Row]) -> String {
+pub fn report(rows: &[Row], sensitivity: u8) -> String {
     let mut text =
         String::from("Label      Seconds   Moving    Small    Still   Score   Wi-Fi/s\n");
     for row in rows {
@@ -198,13 +248,15 @@ pub fn report(rows: &[Row]) -> String {
     if rows.is_empty() {
         text += "Nothing to measure. Each label needs more than 20 seconds of data.\n";
     }
-    text + "\nMoving, Small and Still are what the app reported. The first and last 10 seconds of each label are left out.\n"
+    text + &format!(
+        "\nWorked out again from the recording at sensitivity {sensitivity}, so it can differ a little from what you saw live.\nThe first and last 10 seconds of each label are left out.\n"
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::recorded;
+    use crate::source::silent;
 
     fn folder(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("espresense-{name}-{}", std::process::id()))
@@ -224,15 +276,22 @@ mod tests {
         }
         let path = recorder.finish().unwrap();
         let loaded = load(&path).unwrap();
-        let expected: Recording = packets
+        let expected: Vec<(f64, Packet)> = packets
             .iter()
             .map(|(time, packet)| (time - 10.0, packet.clone()))
             .collect();
-        assert_eq!(loaded, expected);
+        assert_eq!(loaded.packets, expected);
+        assert!(!loaded.is_cut_short);
 
         let bytes = std::fs::read(&path).unwrap();
         std::fs::write(&path, &bytes[..bytes.len() - 2]).unwrap();
-        assert_eq!(load(&path).unwrap(), expected[..2]);
+        let cut = load(&path).unwrap();
+        assert_eq!(cut.packets, &expected[..2]);
+        assert!(cut.is_cut_short);
+        let mut damaged = bytes.clone();
+        damaged[HEADER.len() + 3] = 0xff;
+        std::fs::write(&path, &damaged).unwrap();
+        assert!(load(&path).is_err());
         std::fs::write(&path, b"something else entirely, not ours").unwrap();
         assert!(load(&path).is_err());
 
@@ -243,25 +302,20 @@ mod tests {
 
     #[test]
     fn report_tells_a_still_room_from_movement() {
-        let mut recording: Recording = vec![(0.0, Packet::Label("empty".into()))];
+        let mut packets = Packets::from([(0.0, Packet::Label("empty".into()))]);
         for i in 0..6000 {
             let seconds = i as f64 * 0.02;
             if i == 3000 {
-                recording.push((seconds, Packet::Label("moving".into())));
+                packets.push_back((seconds, Packet::Label("moving".into())));
             }
             let swing = if i < 3000 { 0.0 } else { 20.0 };
             let tilted = 32 + (swing * (seconds * 4.0).sin()) as i32;
             let iq = format!("01{tilted:02x}").repeat(32) + &"0120".repeat(32);
             let line = format!("CSI,{},11,-60,-95,0,{iq}", i * 20);
-            recording.push((seconds, line.into()));
+            packets.push_back((seconds, line.into()));
         }
-        let mut app = App::new(
-            recorded("test", Vec::new(), 1.0),
-            None,
-            "unused".into(),
-            None,
-        );
-        let rows = measure(&mut app, recording);
+        let mut app = App::new(silent("test"), None, "unused".into(), None);
+        let rows = measure(&mut app, Replay::new(packets, 1.0));
         assert_eq!(
             rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
             ["empty", "moving"]
@@ -269,6 +323,6 @@ mod tests {
         assert!(rows[0].still > 95.0 && rows[1].moving > 95.0);
         assert!((38.0..42.0).contains(&rows[0].seconds));
         assert!((45.0..55.0).contains(&rows[0].csi));
-        assert!(report(&rows).contains("moving"));
+        assert!(report(&rows, 5).contains("moving"));
     }
 }

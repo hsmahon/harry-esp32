@@ -144,7 +144,7 @@ Play a recording back as if it were live, or check how often motion detection ag
 
 Add `--speed 4` to play it faster. Keep each label going for at least a minute, because the report leaves out its first and last 10 seconds.
 
-A recording takes about 1 MB a minute. **Keep it private:** it doesn't hold your Wi-Fi password, but it does hold network names, device addresses and signs of when people were home.
+A recording takes about 1 MB a minute. **Keep it private:** it doesn't hold your Wi-Fi password, but it does hold network names, device names and addresses, and signs of when people were home. If you inspect a device while recording, it holds those details too.
 
 ## Tracker alerts
 

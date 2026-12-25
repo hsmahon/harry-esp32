@@ -18,7 +18,8 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use app::{App, Replay, DEFAULT_SENSITIVITY, METERS_PER_FOOT};
+use app::{App, DEFAULT_SENSITIVITY, METERS_PER_FOOT};
+use recording::Replay;
 use view::SortKey;
 
 #[derive(Parser)]
@@ -51,7 +52,7 @@ struct Args {
     mock: bool,
     #[arg(long, value_name = "FILE", conflicts_with_all = ["mock", "ssid"], help = "Play back a recording made with the r key")]
     replay: Option<PathBuf>,
-    #[arg(long, requires = "replay", default_value_t = 1.0, value_parser = speed, help = "Playback speed from 0.1 to 20")]
+    #[arg(long, requires = "replay", conflicts_with = "report", default_value_t = 1.0, value_parser = speed, help = "Playback speed from 0.1 to 20")]
     speed: f64,
     #[arg(
         long,
@@ -101,15 +102,9 @@ fn main() -> io::Result<()> {
         }
         None => None,
     };
-    let mut recording = args.replay.as_deref().map(recording::load).transpose()?;
-    let replay = recording.as_ref().map(|packets| Replay {
-        speed: args.speed,
-        length: recording::length(packets),
-    });
-    let source = if let Some(packets) = recording.take_if(|_| !args.report) {
-        source::recorded("the recording", packets, args.speed)
-    } else if recording.is_some() {
-        source::recorded("the recording", Vec::new(), 1.0)
+    let recording = args.replay.as_deref().map(recording::load).transpose()?;
+    let source = if recording.is_some() {
+        source::silent("the recording")
     } else if args.mock {
         source::mock()
     } else {
@@ -124,11 +119,20 @@ fn main() -> io::Result<()> {
         });
     }
     app.sensitivity = args.sensitivity;
-    app.replay = replay;
-    if let Some(packets) = recording {
-        let rows = recording::measure(&mut app, packets);
-        print!("{}", recording::report(&rows));
-        return Ok(());
+    if let Some(recording) = recording {
+        let replay = Replay::new(recording.packets, args.speed);
+        if args.report {
+            let rows = recording::measure(&mut app, replay);
+            print!("{}", recording::report(&rows, args.sensitivity));
+            if recording.is_cut_short {
+                println!("The end of this recording is missing.");
+            }
+            return Ok(());
+        }
+        if recording.is_cut_short {
+            app.notice = "The end of this recording is missing".into();
+        }
+        app.replay = Some(replay);
     }
 
     let mut terminal = ratatui::init();
