@@ -169,6 +169,7 @@ fn on_key(app: &mut App, key: KeyCode) {
         KeyCode::Char('v') => app.show_signals = !app.show_signals,
         KeyCode::Char('s') => app.scan(),
         KeyCode::Char('t') => app.dismiss_trackers(),
+        KeyCode::Char('b') => app.toggle_focus(),
         KeyCode::Char(']') => app.change_sensitivity(1),
         KeyCode::Char('[') => app.change_sensitivity(-1),
         KeyCode::Char('+' | '=') => app.change_rate(20),
