@@ -58,6 +58,14 @@ pub fn serial(port: &str) -> io::Result<Source> {
     })
 }
 
+pub fn silent(name: &str) -> Source {
+    Source {
+        name: name.into(),
+        lines: channel().1,
+        commands: channel().0,
+    }
+}
+
 fn mock_reply(command: &str) -> Vec<String> {
     let mut words = command.split([' ', '\t']);
     match (words.next(), words.next(), words.next()) {

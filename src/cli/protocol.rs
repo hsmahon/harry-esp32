@@ -154,6 +154,7 @@ pub struct ScannedRouter {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     Boot,
+    Label(String),
     Connecting(String),
     Connected { ip: String, ssid: String },
     Failed(String),
@@ -194,6 +195,7 @@ pub fn active_subcarriers() -> impl Iterator<Item = usize> {
 pub fn read(packet: &Packet) -> Option<Message> {
     match packet {
         Packet::Text(line) => parse(line),
+        Packet::Label(label) => Some(Message::Label(label.clone())),
         Packet::Frame(body) => match body.split_first()? {
             (1, rest) => read_csi(rest),
             (2, rest) => read_advert(rest),

@@ -3,6 +3,7 @@ mod broadcast;
 mod frame;
 mod irk;
 mod protocol;
+mod recording;
 mod services;
 mod signal;
 mod source;
@@ -18,6 +19,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use app::{App, DEFAULT_SENSITIVITY, METERS_PER_FOOT};
+use recording::Replay;
 use view::SortKey;
 
 #[derive(Parser)]
@@ -48,6 +50,23 @@ struct Args {
     sensitivity: u8,
     #[arg(long, help = "Use simulated data instead of an ESP32")]
     mock: bool,
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["mock", "ssid"], help = "Play back a recording made with the r key")]
+    replay: Option<PathBuf>,
+    #[arg(long, requires = "replay", conflicts_with = "report", default_value_t = 1.0, value_parser = speed, help = "Playback speed from 0.1 to 20")]
+    speed: f64,
+    #[arg(
+        long,
+        requires = "replay",
+        help = "Print how well motion detection matched each label, then exit"
+    )]
+    report: bool,
+}
+
+fn speed(text: &str) -> Result<f64, String> {
+    text.parse()
+        .ok()
+        .filter(|speed| (0.1..=20.0).contains(speed))
+        .ok_or_else(|| "use a number from 0.1 to 20".into())
 }
 
 fn feet(text: &str) -> Result<f32, String> {
@@ -83,7 +102,10 @@ fn main() -> io::Result<()> {
         }
         None => None,
     };
-    let source = if args.mock {
+    let recording = args.replay.as_deref().map(recording::load).transpose()?;
+    let source = if recording.is_some() {
+        source::silent("the recording")
+    } else if args.mock {
         source::mock()
     } else {
         source::serial(&args.port)?
@@ -97,6 +119,21 @@ fn main() -> io::Result<()> {
         });
     }
     app.sensitivity = args.sensitivity;
+    if let Some(recording) = recording {
+        let replay = Replay::new(recording.packets, args.speed);
+        if args.report {
+            let rows = recording::measure(&mut app, replay);
+            print!("{}", recording::report(&rows, args.sensitivity));
+            if recording.is_cut_short {
+                println!("The end of this recording is missing.");
+            }
+            return Ok(());
+        }
+        if recording.is_cut_short {
+            app.notice = "The end of this recording is missing".into();
+        }
+        app.replay = Some(replay);
+    }
 
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &mut app);
@@ -170,6 +207,8 @@ fn on_key(app: &mut App, key: KeyCode) {
         KeyCode::Char('s') => app.scan(),
         KeyCode::Char('t') => app.dismiss_trackers(),
         KeyCode::Char('b') => app.toggle_focus(),
+        KeyCode::Char('r') => app.toggle_recording(),
+        KeyCode::Char('l') => app.next_label(),
         KeyCode::Char(']') => app.change_sensitivity(1),
         KeyCode::Char('[') => app.change_sensitivity(-1),
         KeyCode::Char('+' | '=') => app.change_rate(20),

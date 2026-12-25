@@ -131,6 +131,21 @@ doesn't link addresses for unenrolled devices; normal Bluetooth and Wi-Fi
 detection still works. To try a simulated rotation, run `espresense --mock`
 and inspect **Mock enrolled phone** in the Bluetooth list.
 
+## Record and replay
+
+Press `r` to start recording and `r` again to stop. While recording, press `l` to label what's happening: `empty`, `still` or `moving`.
+
+Play a recording back as if it were live, or check how often motion detection agreed with your labels:
+
+```bash
+./target/release/espresense --replay data/recordings/recording-1.esprec
+./target/release/espresense --replay data/recordings/recording-1.esprec --report
+```
+
+Add `--speed 4` to play it faster. Keep each label going for at least a minute, because the report leaves out its first and last 10 seconds.
+
+A recording takes about 1 MB a minute. **Keep it private:** it doesn't hold your Wi-Fi password, but it does hold network names, device names and addresses, and signs of when people were home. If you inspect a device while recording, it holds those details too.
+
 ## Tracker alerts
 
 The app recognizes AirTags and other Find My tags, AirPods, Samsung SmartTags, Tile, Chipolo and Google Find Hub tags. It shows a red alert when one has been within about 25 feet for 10 minutes and its owner doesn't seem to be around. Press `t` to dismiss it.
