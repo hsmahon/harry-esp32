@@ -5,6 +5,7 @@
 #include <esp_bt.h>
 #include <esp_bt_main.h>
 #include <esp_coexist.h>
+#include <esp_crc.h>
 #include <esp_gap_ble_api.h>
 #include <esp_gattc_api.h>
 #include <esp_wifi.h>
@@ -21,10 +22,14 @@ constexpr uint32_t HOP_MS = 4000;
 constexpr uint32_t LIVE_MS = 100;
 constexpr uint32_t HEALTH_MS = 1000;
 constexpr uint32_t CSI_PAUSE_US = 1000000;
-constexpr uint8_t MAX_RATE_HZ = 200;
-constexpr uint8_t START_RATE_HZ = 100;
-constexpr uint8_t EASED_RATE_HZ = 20;
-constexpr uint8_t RATE_STEP_HZ = 5;
+constexpr uint16_t MAX_RATE_HZ = 500;
+constexpr uint16_t START_RATE_HZ = 100;
+constexpr uint16_t EASED_RATE_HZ = 20;
+constexpr uint16_t RATE_STEP_HZ = 20;
+constexpr uint32_t PROBE_MS = 4000;
+constexpr uint32_t AIR_HOLD_MS = 60000;
+constexpr uint32_t PAYLOAD_REPEAT_MS = 5000;
+constexpr size_t LONGEST_BODY = 160;
 constexpr uint32_t EASE_HOLD_MS = 10000;
 constexpr uint32_t BUSY_PERCENT = 85;
 constexpr uint32_t LOAD_SAMPLE_US = 1013;
@@ -82,11 +87,11 @@ struct BleAdvert {
   uint32_t ms;
   uint8_t mac[6];
   Signal signal;
-  int8_t tx_power;
   uint8_t addr_type;
   bool accepts_connections;
-  char vendor[5];
-  char name[33];
+  bool has_payload;
+  uint8_t payload_length;
+  uint8_t payload[ESP_BLE_ADV_DATA_LEN_MAX + ESP_BLE_SCAN_RSP_DATA_LEN_MAX];
 };
 
 struct WifiFrame {
@@ -111,6 +116,8 @@ struct Activity {
   uint32_t sent = 0;
   uint32_t received = 0;
   uint32_t heard_at = 0;
+  uint32_t payload_sum = 0;
+  uint32_t payload_sent_at = 0;
   int32_t rssi_sum = 0;
   uint32_t rssi_squares = 0;
   uint16_t readings = 0;
@@ -196,8 +203,11 @@ static volatile bool link_up = false;
 enum class NextStep { NONE, CONNECT, PASSIVE };
 static NextStep after_scan = NextStep::NONE;
 static bool scanning = false;
-static uint8_t wanted_rate_hz = MAX_RATE_HZ;
-static volatile uint8_t rate_hz = START_RATE_HZ;
+enum class RateLimit { NONE, BOARD, AIR };
+static uint16_t wanted_rate_hz = MAX_RATE_HZ;
+static volatile uint16_t rate_hz = START_RATE_HZ;
+static RateLimit rate_limit = RateLimit::NONE;
+static std::atomic<uint32_t> csi_frames{0};
 static TaskHandle_t idle_task[2];
 static volatile uint32_t load_samples = 0;
 static volatile uint32_t busy_samples[2];
@@ -321,6 +331,7 @@ static void time_csi() {
 static void on_csi(void*, wifi_csi_info_t* info) {
   if (info->len < CSI_LEN || memcmp(info->mac, router_mac, sizeof(router_mac)) != 0) return;
   time_csi();
+  csi_frames++;
   CsiFrame frame;
   frame.ms = millis();
   frame.channel = info->rx_ctrl.channel;
@@ -342,24 +353,14 @@ static void on_advert(esp_ble_gap_cb_param_t::ble_scan_result_evt_param& result)
   advert.addr_type = result.ble_addr_type;
   advert.accepts_connections =
       result.ble_evt_type == ESP_BLE_EVT_CONN_ADV || result.ble_evt_type == ESP_BLE_EVT_CONN_DIR_ADV;
-  advert.tx_power = 127;
-
-  uint8_t length = 0;
-  const uint8_t* name = esp_ble_resolve_adv_data(result.ble_adv, ESP_BLE_AD_TYPE_NAME_CMPL, &length);
-  if (!name) name = esp_ble_resolve_adv_data(result.ble_adv, ESP_BLE_AD_TYPE_NAME_SHORT, &length);
-  if (name) {
-    size_t written = 0;
-    for (size_t i = 0; i < length && written < sizeof(advert.name) - 1; i++) {
-      if (name[i] >= 0x20 && name[i] <= 0x7e) advert.name[written++] = name[i] == ',' ? ' ' : name[i];
-    }
-  }
-  const uint8_t* power = esp_ble_resolve_adv_data(result.ble_adv, ESP_BLE_AD_TYPE_TX_PWR, &length);
-  if (power && length >= 1) advert.tx_power = static_cast<int8_t>(power[0]);
-  const uint8_t* vendor = esp_ble_resolve_adv_data(result.ble_adv, ESP_BLE_AD_MANUFACTURER_SPECIFIC_TYPE, &length);
-  if (vendor && length >= 2) snprintf(advert.vendor, sizeof(advert.vendor), "%02x%02x", vendor[1], vendor[0]);
-  constexpr uint8_t ibeacon[] = {0x4c, 0x00, 0x02, 0x15};
-  if (vendor && length >= 25 && memcmp(vendor, ibeacon, sizeof(ibeacon)) == 0) {
-    advert.tx_power = static_cast<int8_t>(vendor[24]);
+  const size_t length = std::min<size_t>(result.adv_data_len + result.scan_rsp_len, sizeof(advert.payload));
+  const uint32_t sum = esp_crc32_le(length, result.ble_adv, length);
+  if (sum != activity.payload_sum || advert.ms - activity.payload_sent_at > PAYLOAD_REPEAT_MS) {
+    activity.payload_sum = sum;
+    activity.payload_sent_at = advert.ms;
+    advert.has_payload = true;
+    advert.payload_length = length;
+    memcpy(advert.payload, result.ble_adv, length);
   }
   enqueue(ble_queue, &advert, ble_health);
 }
@@ -1085,23 +1086,53 @@ static void measure_load(uint32_t (&load)[2]) {
   }
 }
 
+static void ease_rate(uint16_t rate, RateLimit reason) {
+  rate_hz = std::min(wanted_rate_hz, std::max(EASED_RATE_HZ, rate));
+  rate_limit = reason;
+}
+
 static void govern_rate(uint32_t now, uint32_t load) {
-  static uint32_t eased_at = 0;
+  static uint32_t hold_until = 0;
   static uint32_t last_dropped = 0;
+  static uint32_t probe_started = 0;
+  static uint32_t probe_frames = 0;
+  static uint32_t last_delivered = 0;
+  static uint16_t climbed = 0;
   const uint32_t dropped = csi_health.dropped + ble_health.dropped + wifi_health.dropped;
   const bool strained = dropped != last_dropped || csi_health.peak > CSI_QUEUE_SIZE * 3 / 4 || load > BUSY_PERCENT ||
                         ESP.getFreeHeap() < MEMORY_RESERVE || ESP.getMaxAllocHeap() < BLOCK_RESERVE;
+  const uint32_t frames = csi_frames;
   last_dropped = dropped;
-  if (!connected) {
-    rate_hz = std::min(wanted_rate_hz, START_RATE_HZ);
-  } else if (strained) {
-    rate_hz = std::min<uint8_t>(wanted_rate_hz, std::max<uint8_t>(EASED_RATE_HZ, rate_hz * 3 / 4));
-    eased_at = now;
-  } else if (rate_hz > wanted_rate_hz) {
-    rate_hz = wanted_rate_hz;
-  } else if (now - eased_at > EASE_HOLD_MS) {
-    rate_hz = std::min<uint8_t>(wanted_rate_hz, rate_hz + RATE_STEP_HZ);
+  const auto restart_probe = [&]() {
+    probe_started = now;
+    probe_frames = frames;
+    climbed = 0;
+  };
+  if (!connected || gatt.busy) {
+    if (!connected) ease_rate(START_RATE_HZ, RateLimit::NONE);
+    restart_probe();
+    return;
   }
+  if (strained) {
+    ease_rate(rate_hz * 3 / 4, RateLimit::BOARD);
+    hold_until = now + EASE_HOLD_MS;
+    restart_probe();
+    return;
+  }
+  if (now - probe_started < PROBE_MS) return;
+  const uint32_t delivered = 1000 * (frames - probe_frames) / (now - probe_started);
+  if (climbed && delivered < last_delivered + climbed / 4) {
+    ease_rate(rate_hz - climbed, RateLimit::AIR);
+    hold_until = now + AIR_HOLD_MS;
+    restart_probe();
+    return;
+  }
+  last_delivered = delivered;
+  restart_probe();
+  if (static_cast<int32_t>(now - hold_until) < 0 || rate_hz >= wanted_rate_hz) return;
+  climbed = std::min<uint16_t>(RATE_STEP_HZ, wanted_rate_hz - rate_hz);
+  rate_hz = rate_hz + climbed;
+  rate_limit = RateLimit::NONE;
 }
 
 static void ping_task(void*) {
@@ -1203,14 +1234,80 @@ static void send_health(uint32_t now) {
   measure_load(load);
   const double gap = timing.gaps ? static_cast<double>(timing.sum_us) / timing.gaps : 0;
   const double variance = timing.gaps ? static_cast<double>(timing.sum_squares) / timing.gaps - gap * gap : 0;
-  Serial.printf("HEALTH,%u,%.1f,%s,%u,%u,%u,%u,%u,%u,%u,%.0f,%.0f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n", now, temperatureRead(),
+  Serial.printf("HEALTH,%u,%.1f,%s,%u,%u,%u,%u,%u,%u,%u,%.0f,%.0f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d\n", now, temperatureRead(),
                 reset_name(esp_reset_reason()), ESP.getCpuFreqMHz(), ESP.getFreeHeap(), ESP.getMinFreeHeap(),
                 ESP.getMaxAllocHeap(), ESP.getHeapSize(), slowest_loop_ms, uxTaskGetStackHighWaterMark(nullptr), gap,
                 sqrt(std::max(variance, 0.0)), csi_health.peak, CSI_QUEUE_SIZE, csi_health.dropped.load(),
                 ble_health.peak, BLE_QUEUE_SIZE, ble_health.dropped.load(), wifi_health.peak, WIFI_QUEUE_SIZE,
-                wifi_health.dropped.load(), load[0], load[1], rate_hz);
+                wifi_health.dropped.load(), load[0], load[1], rate_hz,
+                static_cast<int>(rate_limit));
   govern_rate(now, std::max(load[0], load[1]));
   csi_health.peak = ble_health.peak = wifi_health.peak = slowest_loop_ms = 0;
+}
+
+class Frame {
+ public:
+  explicit Frame(uint8_t kind) { add(kind); }
+
+  template <typename T>
+  void add(T value) {
+    add_bytes(&value, sizeof(value));
+  }
+
+  void add_bytes(const void* data, size_t length) {
+    if (length_ + length > LONGEST_BODY) return;
+    memcpy(body_ + length_, data, length);
+    length_ += length;
+  }
+
+  void send() {
+    const uint16_t sum = esp_crc16_le(0, body_, length_);
+    memcpy(body_ + length_, &sum, sizeof(sum));
+    length_ += sizeof(sum);
+    uint8_t wire[LONGEST_BODY + 5];
+    size_t size = 0;
+    wire[size++] = 0;
+    size_t code_at = size++;
+    for (size_t i = 0; i < length_; i++) {
+      if (body_[i]) {
+        wire[size++] = body_[i];
+      } else {
+        wire[code_at] = size - code_at;
+        code_at = size++;
+      }
+    }
+    wire[code_at] = size - code_at;
+    wire[size++] = 0;
+    Serial.write(wire, size);
+  }
+
+ private:
+  uint8_t body_[LONGEST_BODY + 2];
+  size_t length_ = 0;
+};
+
+static void send_csi(const CsiFrame& csi) {
+  Frame frame(1);
+  frame.add(csi.ms);
+  frame.add(csi.channel);
+  frame.add(csi.rssi);
+  frame.add(csi.noise_floor);
+  frame.add<uint8_t>(csi.first_word_invalid);
+  frame.add_bytes(csi.iq + 2, 2 * 26);
+  frame.add_bytes(csi.iq + 2 * 38, 2 * 26);
+  frame.send();
+}
+
+static void send_advert(const BleAdvert& ble) {
+  Frame frame(2);
+  frame.add_bytes(ble.mac, sizeof(ble.mac));
+  frame.add(ble.signal.average);
+  frame.add(ble.signal.readings);
+  frame.add<uint8_t>(std::min(lroundf(ble.signal.spread * 4), 255L));
+  frame.add(ble.addr_type);
+  frame.add<uint8_t>(ble.accepts_connections | ble.has_payload << 1);
+  frame.add_bytes(ble.payload, ble.payload_length);
+  frame.send();
 }
 
 static uint32_t note_depth(QueueHandle_t queue, QueueHealth& health) {
@@ -1223,17 +1320,11 @@ static void send_queued() {
   char mac[13];
   CsiFrame csi;
   for (uint32_t left = note_depth(csi_queue, csi_health); left && xQueueReceive(csi_queue, &csi, 0); left--) {
-    char iq[2 * CSI_LEN + 1];
-    to_hex(csi.iq, CSI_LEN, iq);
-    Serial.printf("CSI,%u,%u,%d,%d,%d,%s\n", csi.ms, csi.channel, csi.rssi, csi.noise_floor, csi.first_word_invalid,
-                  iq);
+    send_csi(csi);
   }
   BleAdvert ble;
   for (uint32_t left = note_depth(ble_queue, ble_health); left && xQueueReceive(ble_queue, &ble, 0); left--) {
-    to_hex(ble.mac, sizeof(ble.mac), mac);
-    Serial.printf("BLE,%u,%s,%d,%d,%u,%d,%s,%s,%u,%.1f\n", ble.ms, mac, ble.signal.average, ble.tx_power, ble.addr_type,
-                  ble.accepts_connections, ble.vendor,
-                  ble.name, ble.signal.readings, ble.signal.spread);
+    send_advert(ble);
   }
   WifiFrame wifi;
   for (uint32_t left = note_depth(wifi_queue, wifi_health); left && xQueueReceive(wifi_queue, &wifi, 0); left--) {

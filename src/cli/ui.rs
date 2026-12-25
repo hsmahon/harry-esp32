@@ -5,7 +5,10 @@ use crate::app::{
     ActiveTable, App, Inspection, Status, Zone, DEVICE_TIMEOUT, METERS_PER_FOOT, MOTION_THRESHOLD,
     PRESENCE_HOLD, ROOM_FEET, SMALL_THRESHOLD, TEMPERATURE_CHECKS, TRAFFIC_HISTORY,
 };
-use crate::protocol::{active_subcarriers, is_guard, Health, Queue, Workload, SUBCARRIERS};
+use crate::broadcast::Owner;
+use crate::protocol::{
+    active_subcarriers, is_guard, Health, Queue, RateLimit, Workload, SUBCARRIERS,
+};
 use crate::services;
 use crate::signal::{mean, median, Estimate, Rssi, WATERFALL_STEP};
 use crate::source::BAUD;
@@ -62,7 +65,10 @@ fn draw_signals(frame: &mut Frame, app: &App) {
     draw_waterfall(frame, waterfall, app);
     draw_health(frame, health, app);
     let keys = "v dashboard · s scan · [ ] sensitivity · +/- rate · q quit";
-    let lines = vec![Line::from(app.notice.as_str().cyan()), keys.dim().into()];
+    let lines = vec![
+        notice(app, vec![app.notice.as_str().cyan()]),
+        keys.dim().into(),
+    ];
     frame.render_widget(Paragraph::new(lines).centered(), footer);
 }
 
@@ -144,6 +150,15 @@ fn warn_if(text: String, is_bad: bool) -> Line<'static> {
     } else {
         text.into()
     }
+}
+
+fn csi_rate(app: &App, workload: Option<&Workload>) -> Line<'static> {
+    let limit = match workload.map(|workload| workload.limit) {
+        Some(RateLimit::Board) => " · board busy",
+        Some(RateLimit::Air) => " · Wi-Fi is full",
+        _ => "",
+    };
+    format!("{} of {} a second{limit}", app.board_rate(), app.rate_hz).into()
 }
 
 fn core_load(workload: &Workload) -> Line<'static> {
@@ -311,10 +326,7 @@ fn draw_health(frame: &mut Frame, area: Rect, app: &App) {
                 .as_ref()
                 .map_or("needs new software".into(), core_load),
         ),
-        (
-            "CSI rate",
-            format!("{} of {} per second allowed", app.board_rate(), app.rate_hz).into(),
-        ),
+        ("CSI rate", csi_rate(app, health.workload.as_ref())),
         ("CSI timing", timing),
         (
             "USB serial",
@@ -1199,7 +1211,7 @@ fn draw_bluetooth_table(frame: &mut Frame, area: Rect, app: &App) {
     let title = format!("Bluetooth · {} devices", app.devices().len());
     let columns = [
         ("Name", 0, 0),
-        ("Type", 9, 0),
+        ("Type", 12, 0),
         ("MAC address", 17, 0),
         ("Zone", 9, 3),
         ("Distance", 10, 0),
@@ -1308,6 +1320,25 @@ fn draw_inspection(frame: &mut Frame, app: &App, inspection: &Inspection) {
                         ),
                     ),
                 ];
+                if let Some(tracker) = device.tracker {
+                    let owner = match tracker.owner {
+                        Owner::Near => "near its owner",
+                        Owner::Away => "away from its owner",
+                        Owner::Unknown => "doesn't say whether its owner is near",
+                    };
+                    facts.push(fact("Tracker", format!("{}, {owner}", tracker.kind)));
+                }
+                if let Some(category) = device.category {
+                    facts.push(fact("Looks like", category.into()));
+                }
+                if !device.services.is_empty() {
+                    let names: Vec<String> = device
+                        .services
+                        .iter()
+                        .map(|id| services::describe(id))
+                        .collect();
+                    facts.push(fact("Offers", names.join(", ")));
+                }
                 if let Some(name) = &device.enrolled_as {
                     facts.insert(2, fact("Enrolled", format!("{name} (IRK matched)")));
                 }
@@ -1538,6 +1569,32 @@ fn draw_inspection(frame: &mut Frame, app: &App, inspection: &Inspection) {
     );
 }
 
+fn notice<'a>(app: &App, usual: Vec<Span<'a>>) -> Line<'a> {
+    let alerts = app.tracker_alerts();
+    let Some(nearest) = alerts.first() else {
+        return usual.into();
+    };
+    let owner = match nearest.tracker.map(|tracker| tracker.owner) {
+        Some(Owner::Away) => "owner not around",
+        _ => "owner unknown",
+    };
+    let more = match alerts.len() - 1 {
+        0 => String::new(),
+        count => format!(" (+{count} more)"),
+    };
+    let minutes = (app.now - nearest.first_seen) / 60.0;
+    Line::from(
+        format!(
+            " TRACKER NEARBY: {} about {} away for {minutes:.0} min, {owner}{more} · t dismiss ",
+            nearest.kind(),
+            feet_and_inches(nearest.estimate.distance),
+        )
+        .white()
+        .on_red()
+        .bold(),
+    )
+}
+
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App, show_radar: bool, show_side: bool) {
     let hint = match (show_radar, show_side) {
         (true, true) => "",
@@ -1547,11 +1604,10 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App, show_radar: bool, show_
     };
     let keys = "Tab list · 1-4 sort · f filter · ↑↓ select · Enter inspect · s scan · c calibrate · [ ] sensitivity · +/- rate · q quit";
     let lines = vec![
-        Line::from(vec![
-            "v signals · ".dim(),
-            app.notice.as_str().cyan(),
-            hint.dim(),
-        ]),
+        notice(
+            app,
+            vec!["v signals · ".dim(), app.notice.as_str().cyan(), hint.dim()],
+        ),
         Line::from(keys.dim()),
     ];
     frame.render_widget(Paragraph::new(lines).centered(), area);
@@ -1757,7 +1813,7 @@ mod tests {
         for nonce in [1, 2] {
             let mac = crate::irk::generate_rpa(&irk, [0, 0, nonce]);
             line_tx
-                .send(format!("BLE,1,{mac},-55,127,1,0,,Sensor"))
+                .send(format!("BLE,1,{mac},-55,127,1,0,,Sensor").into())
                 .unwrap();
         }
         app.update();

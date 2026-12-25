@@ -1,5 +1,8 @@
 use std::str::{FromStr, Split};
 
+use crate::broadcast::Broadcast;
+use crate::frame::Packet;
+
 pub const SUBCARRIERS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +27,33 @@ pub struct Csi {
     pub phases: [f32; SUBCARRIERS],
 }
 
+impl Csi {
+    fn new(
+        ms: u32,
+        channel: u8,
+        rssi: i32,
+        noise_floor: i32,
+        first_word_invalid: bool,
+        iq: &[f32],
+    ) -> Self {
+        let polar = |k: usize| {
+            if first_word_invalid && k < 2 {
+                return (0.0, 0.0);
+            }
+            let (imaginary, real) = (iq[2 * k], iq[2 * k + 1]);
+            (real.hypot(imaginary), imaginary.atan2(real))
+        };
+        Self {
+            ms,
+            channel,
+            rssi,
+            noise_floor,
+            amplitudes: std::array::from_fn(|k| polar(k).0),
+            phases: std::array::from_fn(|k| polar(k).1),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Queue {
     pub peak: u32,
@@ -35,6 +65,14 @@ pub struct Queue {
 pub struct Workload {
     pub core_percent: [u32; 2],
     pub rate_hz: u32,
+    pub limit: RateLimit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RateLimit {
+    None,
+    Board,
+    Air,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,11 +116,9 @@ impl From<i32> for Reading {
 pub struct Advert {
     pub mac: String,
     pub reading: Reading,
-    pub tx_power: Option<i32>,
     pub address_type: u8,
     pub accepts_connections: bool,
-    pub vendor_id: String,
-    pub name: String,
+    pub broadcast: Option<Broadcast>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,6 +190,57 @@ pub fn active_subcarriers() -> impl Iterator<Item = usize> {
     (0..SUBCARRIERS).filter(|&k| !is_guard(k))
 }
 
+pub fn read(packet: &Packet) -> Option<Message> {
+    match packet {
+        Packet::Text(line) => parse(line),
+        Packet::Frame(body) => match body.split_first()? {
+            (1, rest) => read_csi(rest),
+            (2, rest) => read_advert(rest),
+            _ => None,
+        },
+    }
+}
+
+fn read_csi(body: &[u8]) -> Option<Message> {
+    let (&[a, b, c, d, channel, rssi, noise_floor, first_word_invalid], measured) =
+        body.split_first_chunk()?;
+    if measured.len() != 2 * active_subcarriers().count() {
+        return None;
+    }
+    let mut iq = [0.0; 2 * SUBCARRIERS];
+    for (k, pair) in active_subcarriers().zip(measured.as_chunks::<2>().0) {
+        iq[2 * k] = pair[0] as i8 as f32;
+        iq[2 * k + 1] = pair[1] as i8 as f32;
+    }
+    Some(Message::Csi(Box::new(Csi::new(
+        u32::from_le_bytes([a, b, c, d]),
+        channel,
+        rssi as i8 as i32,
+        noise_floor as i8 as i32,
+        first_word_invalid != 0,
+        &iq,
+    ))))
+}
+
+fn read_advert(body: &[u8]) -> Option<Message> {
+    let (mac, rest) = body.split_first_chunk::<6>()?;
+    let (&[rssi, low, high, spread, address_type, flags], payload) = rest.split_first_chunk()?;
+    let count = u16::from_le_bytes([low, high]) as u32;
+    (count > 0).then(|| {
+        Message::Advert(Advert {
+            mac: mac.iter().map(|byte| format!("{byte:02x}")).collect(),
+            reading: Reading {
+                rssi: rssi as i8 as i32,
+                count,
+                spread: spread as f32 / 4.0,
+            },
+            address_type,
+            accepts_connections: flags & 1 != 0,
+            broadcast: (flags & 2 != 0).then(|| Broadcast::parse(payload)),
+        })
+    })
+}
+
 pub fn parse(line: &str) -> Option<Message> {
     let (kind, rest) = line.split_once(',').unwrap_or((line, ""));
     let mut fields = rest.split(',');
@@ -180,14 +267,20 @@ pub fn parse(line: &str) -> Option<Message> {
             .map(Message::Health),
         "CSI" => parse_csi(&mut fields),
         "BLE" => {
+            let mac = mac(fields.next()?)?;
+            let reading = next::<i32>(&mut fields)?.into();
+            let tx_power = Some(next(&mut fields)?).filter(|&power| power != 127);
             let mut advert = Advert {
-                mac: mac(fields.next()?)?,
-                reading: next::<i32>(&mut fields)?.into(),
-                tx_power: Some(next(&mut fields)?).filter(|&power| power != 127),
+                mac,
+                reading,
                 address_type: next(&mut fields)?,
                 accepts_connections: fields.next()? == "1",
-                vendor_id: fields.next()?.into(),
-                name: fields.next()?.trim().into(),
+                broadcast: Some(Broadcast {
+                    tx_power,
+                    vendor_id: fields.next()?.into(),
+                    name: fields.next()?.trim().into(),
+                    ..Broadcast::default()
+                }),
             };
             advert.reading = summary(advert.reading, &mut fields)?;
             Some(Message::Advert(advert))
@@ -325,6 +418,12 @@ fn parse_health(fields: &mut Split<char>) -> Option<Health> {
             Some(first) => Some(Workload {
                 core_percent: [first.parse().ok()?, next(fields)?],
                 rate_hz: next(fields)?,
+                limit: match fields.next() {
+                    None | Some("0") => RateLimit::None,
+                    Some("1") => RateLimit::Board,
+                    Some("2") => RateLimit::Air,
+                    _ => return None,
+                },
             }),
             None => None,
         },
@@ -345,21 +444,14 @@ fn parse_csi(fields: &mut Split<char>) -> Option<Message> {
         .into_iter()
         .map(|byte| byte as i8 as f32)
         .collect();
-    let polar = |k: usize| {
-        if first_word_invalid && k < 2 {
-            return (0.0, 0.0);
-        }
-        let (imaginary, real) = (iq[2 * k], iq[2 * k + 1]);
-        (real.hypot(imaginary), imaginary.atan2(real))
-    };
-    Some(Message::Csi(Box::new(Csi {
+    Some(Message::Csi(Box::new(Csi::new(
         ms,
         channel,
         rssi,
         noise_floor,
-        amplitudes: std::array::from_fn(|k| polar(k).0),
-        phases: std::array::from_fn(|k| polar(k).1),
-    })))
+        first_word_invalid,
+        &iq,
+    ))))
 }
 
 #[cfg(test)]
@@ -419,6 +511,67 @@ mod tests {
     }
 
     #[test]
+    fn reads_compact_csi_like_the_text_form() {
+        let iq: Vec<u8> = (0..128).map(|i| (i * 37 % 251) as u8).collect();
+        let mut body = vec![1, 42, 0, 0, 0, 11, -72i8 as u8, -95i8 as u8, 1];
+        active_subcarriers().for_each(|k| body.extend(&iq[2 * k..2 * k + 2]));
+        let hex: String = iq.iter().map(|byte| format!("{byte:02x}")).collect();
+        let (Some(Message::Csi(compact)), Some(Message::Csi(text))) = (
+            read(&Packet::Frame(body.clone())),
+            parse(&format!("CSI,42,11,-72,-95,1,{hex}")),
+        ) else {
+            panic!()
+        };
+        assert_eq!(
+            (compact.ms, compact.rssi, compact.noise_floor),
+            (42, -72, -95)
+        );
+        for k in active_subcarriers() {
+            assert_eq!(compact.amplitudes[k], text.amplitudes[k]);
+            assert_eq!(compact.phases[k], text.phases[k]);
+        }
+        body.pop();
+        assert_eq!(read(&Packet::Frame(body)), None);
+    }
+
+    #[test]
+    fn reads_compact_adverts() {
+        let head = [
+            2,
+            0xaa,
+            0xbb,
+            0xcc,
+            0x11,
+            0x22,
+            0x33,
+            -60i8 as u8,
+            4,
+            0,
+            10,
+            1,
+        ];
+        let read = |rest: &[u8]| read(&Packet::Frame([&head[..], rest].concat()));
+        let Some(Message::Advert(advert)) = read(&[3, 3, 0x09, b'H', b'i']) else {
+            panic!()
+        };
+        assert_eq!(advert.mac, "aabbcc112233");
+        assert_eq!(
+            advert.reading,
+            Reading {
+                rssi: -60,
+                count: 4,
+                spread: 2.5
+            }
+        );
+        assert_eq!(advert.broadcast.unwrap().name, "Hi");
+        let Some(Message::Advert(unchanged)) = read(&[1]) else {
+            panic!()
+        };
+        assert_eq!(unchanged.broadcast, None);
+        assert_eq!(read(&[]), None);
+    }
+
+    #[test]
     fn parses_health() {
         let line = "HEALTH,5000,48.9,power on,240,90000,80000,60000,300000,12,5000,10010,850,3,32,1,2,64,0,4,64,7";
         let Some(Message::Health(health)) = parse(line) else {
@@ -436,9 +589,10 @@ mod tests {
         let workload = Workload {
             core_percent: [35, 12],
             rate_hz: 150,
+            limit: RateLimit::None,
         };
         assert_eq!(health.workload, Some(workload));
-        assert_eq!(parse(&format!("{line},35,12,150,1")), None);
+        assert_eq!(parse(&format!("{line},35,12,150,3")), None);
     }
 
     #[test]
@@ -447,11 +601,12 @@ mod tests {
         else {
             panic!()
         };
+        let broadcast = advert.broadcast.unwrap();
         assert_eq!(
             (
-                advert.tx_power,
-                advert.vendor_id.as_str(),
-                advert.name.as_str()
+                broadcast.tx_power,
+                broadcast.vendor_id.as_str(),
+                broadcast.name.as_str()
             ),
             (None, "004c", "Phone")
         );

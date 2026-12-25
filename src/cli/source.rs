@@ -1,9 +1,10 @@
 use rand::Rng;
-use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
+use crate::frame::{Packet, Splitter};
 use crate::irk::generate_rpa;
 
 pub const BAUD: u32 = 921_600;
@@ -11,7 +12,7 @@ pub const MOCK_IRK: [u8; 16] = [0x42; 16];
 
 pub struct Source {
     pub name: String,
-    pub lines: Receiver<String>,
+    pub lines: Receiver<Packet>,
     pub commands: Sender<String>,
 }
 
@@ -20,7 +21,7 @@ pub fn serial(port: &str) -> io::Result<Source> {
         .timeout(Duration::from_millis(100))
         .open()
         .map_err(|error| io::Error::other(format!("cannot open {port}: {error}")))?;
-    let mut reader = BufReader::new(writer.try_clone()?);
+    let mut reader = writer.try_clone()?;
     let (line_tx, lines) = channel();
     let (commands, command_rx) = channel::<String>();
 
@@ -32,22 +33,19 @@ pub fn serial(port: &str) -> io::Result<Source> {
         }
     });
     thread::spawn(move || {
-        let mut buffer = Vec::new();
+        let mut splitter = Splitter::default();
+        let mut buffer = [0; 4096];
         loop {
-            match reader.read_until(b'\n', &mut buffer) {
-                Ok(0) => {}
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buffer)
-                        .trim_end_matches(['\r', '\n'])
-                        .to_string();
-                    buffer.clear();
-                    if line_tx.send(line).is_err() {
+            match reader.read(&mut buffer) {
+                Ok(size) => {
+                    let mut packets = splitter.push(&buffer[..size]).into_iter();
+                    if packets.any(|packet| line_tx.send(packet).is_err()) {
                         break;
                     }
                 }
                 Err(error) if error.kind() == ErrorKind::TimedOut => {}
                 Err(error) => {
-                    let _ = line_tx.send(format!("ERROR,serial connection lost: {error}"));
+                    let _ = line_tx.send(format!("ERROR,serial connection lost: {error}").into());
                     break;
                 }
             }
@@ -112,7 +110,7 @@ pub fn mock() -> Source {
                 .try_iter()
                 .flat_map(|command| mock_reply(&command))
             {
-                let _ = line_tx.send(reply);
+                let _ = line_tx.send(reply.into());
             }
             let ms = step * 20;
             let moving = ms % 20_000 > 12_000;
@@ -189,7 +187,18 @@ pub fn mock() -> Source {
                     rng.gen_range(-78..-74)
                 ));
             }
-            if lines.into_iter().any(|line| line_tx.send(line).is_err()) {
+            let mut packets: Vec<Packet> = lines.into_iter().map(Packet::from).collect();
+            if step % 100 == 0 {
+                let mut airtag = vec![2, 0xd2, 0x5a, 0x7a, 0x67, 0x00, 0x05];
+                airtag.extend([rng.gen_range(-72i8..-69) as u8, 1, 0, 0, 1, 2]);
+                airtag.extend([0x1e, 0xff, 0x4c, 0, 0x12, 0x19, 0x10]);
+                airtag.extend([0x33; 24]);
+                packets.push(Packet::Frame(airtag));
+            }
+            if packets
+                .into_iter()
+                .any(|packet| line_tx.send(packet).is_err())
+            {
                 break;
             }
             thread::sleep(Duration::from_millis(20));

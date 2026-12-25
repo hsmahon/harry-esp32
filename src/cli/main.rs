@@ -1,4 +1,6 @@
 mod app;
+mod broadcast;
+mod frame;
 mod irk;
 mod protocol;
 mod services;
@@ -166,10 +168,11 @@ fn on_key(app: &mut App, key: KeyCode) {
     match key {
         KeyCode::Char('v') => app.show_signals = !app.show_signals,
         KeyCode::Char('s') => app.scan(),
+        KeyCode::Char('t') => app.dismiss_trackers(),
         KeyCode::Char(']') => app.change_sensitivity(1),
         KeyCode::Char('[') => app.change_sensitivity(-1),
-        KeyCode::Char('+' | '=') => app.change_rate(10),
-        KeyCode::Char('-') => app.change_rate(-10),
+        KeyCode::Char('+' | '=') => app.change_rate(20),
+        KeyCode::Char('-') => app.change_rate(-20),
         KeyCode::Esc => app.show_signals = false,
         _ if app.show_signals => {}
         KeyCode::Enter => app.inspect(),

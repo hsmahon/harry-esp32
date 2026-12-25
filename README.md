@@ -92,11 +92,11 @@ Press `v` to switch to a second page, and `v` again to go back.
 - **CSI Waterfall:** each row is a quarter of a second and each column is one slice of the Wi-Fi signal. Dark means nothing changed. Movement shows up as bands of color. It only works when the board has joined your Wi-Fi.
 - **Firmware Health:** the board's temperature, memory, processor load, uptime, timing and any data it had to throw away.
 
-The board reads your Wi-Fi up to 200 times a second. If it gets too busy or runs low on memory, it slows down by itself, then speeds back up. Press `-` or `+` to change the limit.
+The board reads your Wi-Fi up to 300 times a second. It starts slower and speeds up only while that brings in more data, and it slows down if it gets too busy or runs low on memory. Press `-` or `+` to change the limit, up to 500.
 
 The temperature is the chip's own, not the room's. The sensor isn't calibrated, so the number can be far off. Use it to see whether the chip is warming up or cooling down. Some ESP32 chips have no working sensor, and the app says so.
 
-If you set up your board before this page existed, run `pio run -t upload` again to get the health readings.
+After you update the app, run `pio run -t upload` again so the board matches it.
 
 ## Enroll your own Bluetooth LE devices
 
@@ -128,6 +128,14 @@ espresense resolves RPAs locally, without sending keys to the ESP32. It
 doesn't link addresses for unenrolled devices; normal Bluetooth and Wi-Fi
 detection still works. To try a simulated rotation, run `espresense --mock`
 and inspect **Mock enrolled phone** in the Bluetooth list.
+
+## Tracker alerts
+
+The app recognizes AirTags and other Find My tags, AirPods, Samsung SmartTags, Tile, Chipolo and Google Find Hub tags. It shows a red alert when one has been within about 25 feet for 10 minutes and its owner doesn't seem to be around. Press `t` to dismiss it.
+
+- **It may be harmless.** A neighbor's tag, or your own while your phone is out, can set it off.
+- **Tile and Chipolo don't say whether their owner is near,** so yours will set it off too.
+- **It isn't a safety tool.** The board stays in one place, so it can't tell whether a tag is following you, and it can miss tags. Use your phone's built-in tracker alerts for that.
 
 ## How accurate are the distances?
 
