@@ -158,7 +158,12 @@ fn csi_rate(app: &App, workload: Option<&Workload>) -> Line<'static> {
         Some(RateLimit::Air) => " · Wi-Fi is full",
         _ => "",
     };
-    format!("{} of {} a second{limit}", app.board_rate(), app.rate_hz).into()
+    format!(
+        "{:.0} received · {} asked{limit}",
+        app.csi_per_second(),
+        app.board_rate()
+    )
+    .into()
 }
 
 fn core_load(workload: &Workload) -> Line<'static> {
@@ -704,9 +709,9 @@ fn draw_wifi(frame: &mut Frame, area: Rect, app: &App) {
             dbm((!observed.is_empty()).then(|| mean(&observed) as i32)).into(),
         ),
         (
-            "CSI fps",
+            "CSI rate",
             Line::from(format!(
-                "{:.0} of {} requested",
+                "{:.0} received · {} asked",
                 app.csi_per_second(),
                 app.board_rate()
             ))
