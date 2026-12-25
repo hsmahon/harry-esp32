@@ -612,7 +612,6 @@ static void pause_bluetooth(bool pause) {
   if (pause != bluetooth_paused) {
     bluetooth_paused = pause;
     if (pause && gatt.busy) {
-      esp_ble_gap_disconnect(gatt.mac);
       finish_gatt("Bluetooth was paused");
     } else if (pause) {
       esp_ble_gap_stop_scanning();

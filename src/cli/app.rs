@@ -535,6 +535,7 @@ impl App {
                     self.focus_ended = self.now;
                 }
                 self.bluetooth_paused = false;
+                self.focus_asked = self.focus_asked.map(|_| self.now);
                 self.configure_board();
             }
             Message::Connecting(ssid) => {
@@ -561,6 +562,8 @@ impl App {
             Message::Bluetooth { is_paused } => {
                 if is_paused == self.wants_focus {
                     self.focus_asked = None;
+                } else if self.focus_asked.is_none() {
+                    self.wants_focus = is_paused;
                 }
                 if self.bluetooth_paused && !is_paused {
                     self.focus_ended = self.now;
@@ -925,6 +928,9 @@ impl App {
     }
 
     pub fn tracker_alerts(&self) -> Vec<&Device> {
+        if self.bluetooth_paused {
+            return Vec::new();
+        }
         self.devices()
             .into_iter()
             .filter(|device| {
@@ -1536,6 +1542,16 @@ mod tests {
         app.now = 20.0;
         app.refresh();
         assert!(app.wants_focus && app.bluetooth_paused);
+        app.toggle_focus();
+        app.now = 24.0;
+        app.handle(Message::Boot);
+        app.now = 27.0;
+        app.refresh();
+        assert!(app.focus_asked.is_some());
+        app.now = 40.0;
+        app.refresh();
+        feed(&mut app, 41.0, "EVENT,BLUETOOTH,OFF");
+        assert!(app.wants_focus);
     }
 
     #[test]
@@ -1915,6 +1931,10 @@ mod tests {
         };
         assert_eq!(macs(&app), ["d20000000001"]);
         assert_eq!(app.tracker_alerts()[0].kind(), "AirTag");
+        app.bluetooth_paused = true;
+        assert!(app.tracker_alerts().is_empty());
+        app.bluetooth_paused = false;
+        assert_eq!(app.tracker_alerts().len(), 1);
         app.dismiss_trackers();
         assert!(app.tracker_alerts().is_empty());
         hear(&mut app, 610.0, 2, -60, &away);
