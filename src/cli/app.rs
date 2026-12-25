@@ -37,6 +37,7 @@ const DEFAULT_RATE: u16 = 200;
 const MAX_RATE: u16 = 500;
 const TRACKER_STAY: f64 = 600.0;
 const TRACKER_GRACE: f64 = 60.0;
+const FOCUS_RECOVERY: f64 = 20.0;
 const OLD_FIRMWARE_RATE: u32 = 100;
 pub const DEFAULT_SENSITIVITY: u8 = 5;
 const DATA_TIMEOUT: f64 = 3.0;
@@ -366,6 +367,9 @@ pub struct App {
     pub has_temperature: bool,
     pub unreadable_lines: u32,
     pub show_signals: bool,
+    wants_focus: bool,
+    pub bluetooth_paused: bool,
+    focus_ended: f64,
     pub energy: VecDeque<f32>,
     pub adverts: VecDeque<f64>,
     pub total_packets: u64,
@@ -424,6 +428,9 @@ impl App {
             has_temperature: false,
             unreadable_lines: 0,
             show_signals: false,
+            wants_focus: false,
+            bluetooth_paused: false,
+            focus_ended: f64::MIN,
             energy: VecDeque::new(),
             adverts: VecDeque::new(),
             total_packets: 0,
@@ -452,11 +459,28 @@ impl App {
 
     fn configure_board(&self) {
         self.send(format!("RATE {}", self.rate_hz));
+        self.send_focus();
         self.scan();
         self.send(match &self.wifi {
             Some((ssid, password)) => format!("WIFI\t{ssid}\t{password}"),
             None => "PASSIVE".into(),
         });
+    }
+
+    fn send_focus(&self) {
+        let state = if self.wants_focus { "OFF" } else { "ON" };
+        self.send(format!("BLE {state}"));
+    }
+
+    pub fn toggle_focus(&mut self) {
+        self.wants_focus = !self.bluetooth_paused;
+        self.notice = if self.wants_focus {
+            "Asking the board to pause Bluetooth"
+        } else {
+            "Asking the board to resume Bluetooth"
+        }
+        .into();
+        self.send_focus();
     }
 
     pub fn scan(&self) {
@@ -503,6 +527,7 @@ impl App {
                 self.health.clear();
                 self.has_temperature = false;
                 self.unreadable_lines = 0;
+                self.bluetooth_paused = false;
                 self.configure_board();
             }
             Message::Connecting(ssid) => {
@@ -525,6 +550,13 @@ impl App {
                 self.link = "passive".into();
                 self.ip = None;
                 self.notice = "Listening without joining a network".into();
+            }
+            Message::Bluetooth { is_paused } => {
+                if self.bluetooth_paused && !is_paused {
+                    self.focus_ended = self.now;
+                    self.notice = "Bluetooth is listening again".into();
+                }
+                self.bluetooth_paused = is_paused;
             }
             Message::Error(error) => self.notice = format!("ESP32 error: {error}"),
             Message::Scan(count) => {
@@ -986,6 +1018,9 @@ impl App {
     }
 
     pub fn arrivals(&self) -> usize {
+        if self.now - self.focus_ended <= FOCUS_RECOVERY {
+            return 0;
+        }
         self.devices
             .values()
             .filter(|d| self.now - d.first_seen <= 10.0)
@@ -1188,6 +1223,9 @@ impl App {
         };
         let command = match self.active {
             ActiveTable::Bluetooth => match self.devices.get(&mac) {
+                _ if self.bluetooth_paused => {
+                    Err("Bluetooth is paused. Press b on the main screen to resume it".to_string())
+                }
                 Some(device) if !device.accepts_connections => Err(
                     "It is only broadcasting right now, so it cannot be connected to".to_string(),
                 ),
@@ -1426,10 +1464,35 @@ mod tests {
     #[test]
     fn board_is_configured_at_start_and_after_reboot() {
         let (mut app, sent) = app(Some(("Home".into(), "secret".into())));
-        let expected = ["RATE 200", "SCAN", "WIFI\tHome\tsecret"];
+        let expected = ["RATE 200", "BLE ON", "SCAN", "WIFI\tHome\tsecret"];
         assert_eq!(sent.try_iter().collect::<Vec<_>>(), expected);
         feed(&mut app, 1.0, "BOOT");
         assert_eq!(sent.try_iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn wifi_focus_follows_the_board_and_survives_a_restart() {
+        let (mut app, sent) = app(None);
+        app.toggle_focus();
+        assert_eq!(sent.try_iter().last().unwrap(), "BLE OFF");
+        assert!(!app.bluetooth_paused);
+        feed(&mut app, 1.0, "BLE,1,aabbcc112233,-60,127,1,1,004c,");
+        feed(&mut app, 1.0, "EVENT,BLUETOOTH,OFF");
+        assert!(app.bluetooth_paused);
+        app.switch_table();
+        app.inspect();
+        assert!(!app.inspection.as_ref().unwrap().is_running);
+        feed(&mut app, 2.0, "BOOT");
+        assert!(!app.bluetooth_paused);
+        assert!(sent.try_iter().any(|command| command == "BLE OFF"));
+        feed(&mut app, 3.0, "EVENT,BLUETOOTH,OFF");
+        app.toggle_focus();
+        assert_eq!(sent.try_iter().last().unwrap(), "BLE ON");
+        feed(&mut app, 100.0, "EVENT,BLUETOOTH,ON");
+        feed(&mut app, 101.0, "BLE,1,aabbcc112244,-90,127,1,1,004c,");
+        assert_eq!(app.arrivals(), 0);
+        feed(&mut app, 125.0, "BLE,1,aabbcc112255,-90,127,1,1,004c,");
+        assert_eq!(app.arrivals(), 1);
     }
 
     #[test]

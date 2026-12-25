@@ -82,6 +82,7 @@ fn mock_reply(command: &str) -> Vec<String> {
         ]
         .map(|(kind, detail)| format!("{kind},{mac},{detail}"))
         .to_vec(),
+        (Some("BLE"), Some(state), _) => vec![format!("EVENT,BLUETOOTH,{state}")],
         (Some("WIFI"), ..) => {
             let ssid = command.split('\t').nth(1).unwrap_or_default();
             vec![format!("EVENT,CONNECTED,192.168.1.42,{ssid}")]
@@ -105,9 +106,15 @@ pub fn mock() -> Source {
         for line in setup {
             let _ = line_tx.send(line.into());
         }
+        let mut hears_bluetooth = true;
         for step in 0u32.. {
             for reply in command_rx
                 .try_iter()
+                .inspect(|command| match command.as_str() {
+                    "BLE OFF" => hears_bluetooth = false,
+                    "BLE ON" => hears_bluetooth = true,
+                    _ => {}
+                })
                 .flat_map(|command| mock_reply(&command))
             {
                 let _ = line_tx.send(reply.into());
@@ -156,7 +163,7 @@ pub fn mock() -> Source {
                     peaks[0], peaks[1], peaks[2], rng.gen_range(25..35), rng.gen_range(8..14)
                 ));
             }
-            if step % 15 == 0 {
+            if hears_bluetooth && step % 15 == 0 {
                 let mut advert = |mac: &str, level: i32, swing: i32, rest: &str| {
                     let rssi = level + rng.gen_range(-swing..=swing);
                     lines.push(format!("BLE,{ms},{mac},{rssi},127,{rest}"));
@@ -188,7 +195,7 @@ pub fn mock() -> Source {
                 ));
             }
             let mut packets: Vec<Packet> = lines.into_iter().map(Packet::from).collect();
-            if step % 100 == 0 {
+            if hears_bluetooth && step % 100 == 0 {
                 let mut airtag = vec![2, 0xd2, 0x5a, 0x7a, 0x67, 0x00, 0x05];
                 airtag.extend([rng.gen_range(-72i8..-69) as u8, 1, 0, 0, 1, 2]);
                 airtag.extend([0x1e, 0xff, 0x4c, 0, 0x12, 0x19, 0x10]);

@@ -64,7 +64,7 @@ fn draw_signals(frame: &mut Frame, app: &App) {
     draw_banner(frame, banner, app);
     draw_waterfall(frame, waterfall, app);
     draw_health(frame, health, app);
-    let keys = "v dashboard · s scan · [ ] sensitivity · +/- rate · q quit";
+    let keys = "v dashboard · b Wi-Fi focus · s scan · [ ] sensitivity · +/- rate · q quit";
     let lines = vec![
         notice(app, vec![app.notice.as_str().cyan()]),
         keys.dim().into(),
@@ -794,7 +794,16 @@ fn draw_bluetooth(frame: &mut Frame, area: Rect, app: &App) {
         ),
         ("Top vendors", vendors.join(" · ").into()),
     ];
-    draw_pairs(frame, area, "Bluetooth (BLE) Stats", pairs);
+    draw_pairs(
+        frame,
+        area,
+        if app.bluetooth_paused {
+            "Bluetooth Stats · paused"
+        } else {
+            "Bluetooth (BLE) Stats"
+        },
+        pairs,
+    );
 }
 
 fn draw_motion(frame: &mut Frame, area: Rect, app: &App) {
@@ -1220,7 +1229,12 @@ fn draw_wifi_table(frame: &mut Frame, area: Rect, app: &App) {
 
 fn draw_bluetooth_table(frame: &mut Frame, area: Rect, app: &App) {
     let devices = app.arranged_bluetooth();
-    let title = format!("Bluetooth · {} devices", app.devices().len());
+    let state = if app.bluetooth_paused {
+        " · paused"
+    } else {
+        ""
+    };
+    let title = format!("Bluetooth · {} devices{state}", app.devices().len());
     let columns = [
         ("Name", 0, 0),
         ("Type", 12, 0),
@@ -1584,6 +1598,10 @@ fn draw_inspection(frame: &mut Frame, app: &App, inspection: &Inspection) {
 fn notice<'a>(app: &App, usual: Vec<Span<'a>>) -> Line<'a> {
     let alerts = app.tracker_alerts();
     let Some(nearest) = alerts.first() else {
+        if app.bluetooth_paused {
+            let text = " WI-FI FOCUS: Bluetooth is paused, with its distances and tracker alerts · b resume ";
+            return text.black().on_yellow().bold().into();
+        }
         return usual.into();
     };
     let owner = match nearest.tracker.map(|tracker| tracker.owner) {
@@ -1618,7 +1636,11 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App, show_radar: bool, show_
     let lines = vec![
         notice(
             app,
-            vec!["v signals · ".dim(), app.notice.as_str().cyan(), hint.dim()],
+            vec![
+                "v signals · b Wi-Fi focus · ".dim(),
+                app.notice.as_str().cyan(),
+                hint.dim(),
+            ],
         ),
         Line::from(keys.dim()),
     ];

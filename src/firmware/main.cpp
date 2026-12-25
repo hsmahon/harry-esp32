@@ -28,10 +28,11 @@ constexpr uint16_t EASED_RATE_HZ = 20;
 constexpr uint16_t RATE_STEP_HZ = 20;
 constexpr uint32_t PROBE_MS = 4000;
 constexpr uint32_t AIR_HOLD_MS = 60000;
+constexpr uint8_t FAILED_CLIMBS = 2;
 constexpr uint32_t PAYLOAD_REPEAT_MS = 5000;
 constexpr size_t LONGEST_BODY = 160;
 constexpr uint32_t EASE_HOLD_MS = 10000;
-constexpr uint32_t BUSY_PERCENT = 85;
+constexpr uint32_t BUSY_PERCENT = 92;
 constexpr uint32_t LOAD_SAMPLE_US = 1013;
 constexpr uint32_t MEMORY_RESERVE = 40000;
 constexpr uint32_t BLOCK_RESERVE = 20000;
@@ -433,12 +434,18 @@ static void report(const char* kind, const uint8_t* mac, const char* detail) {
   Serial.printf("%s,%s,%s\n", kind, text, detail);
 }
 
+static volatile bool bluetooth_paused = false;
+
+static void resume_scanning() {
+  if (!bluetooth_paused) esp_ble_gap_start_scanning(0);
+}
+
 static void release_gatt() {
   gatt.connected = gatt.closing = false;
   gatt.retry_at = 0;
   gatt.busy = false;
   esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
-  esp_ble_gap_start_scanning(0);
+  resume_scanning();
 }
 
 static void finish_gatt(const char* result) {
@@ -580,6 +587,10 @@ static void inspect_bluetooth(const String& mac, int addr_type) {
   uint8_t address[6];
   if (!parse_mac(mac, address)) return;
   GattLock lock;
+  if (bluetooth_paused) {
+    report("DONE", address, "Bluetooth is paused");
+    return;
+  }
   if (gatt.busy) {
     if (!gatt.closing && memcmp(address, gatt.mac, 6) == 0) return;
     report("DONE", address, "busy with another device, try again shortly");
@@ -594,6 +605,19 @@ static void inspect_bluetooth(const String& mac, int addr_type) {
   gatt.busy = true;
   esp_coex_preference_set(ESP_COEX_PREFER_BT);
   if (esp_ble_gap_stop_scanning() != ESP_OK) finish_gatt("could not pause scanning");
+}
+
+static void pause_bluetooth(bool pause) {
+  GattLock lock;
+  if (pause != bluetooth_paused) {
+    bluetooth_paused = pause;
+    if (pause) {
+      esp_ble_gap_stop_scanning();
+    } else if (!gatt.busy) {
+      resume_scanning();
+    }
+  }
+  Serial.printf("EVENT,BLUETOOTH,%s\n", pause ? "OFF" : "ON");
 }
 
 static void watch_gatt(uint32_t now) {
@@ -906,10 +930,10 @@ static void inspect_wifi(const String& mac, bool is_router) {
 
 static void on_ble_event(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
   if (event == ESP_GAP_BLE_SCAN_PARAM_SET_COMPLETE_EVT) {
-    esp_ble_gap_start_scanning(0);
+    resume_scanning();
   } else if (event == ESP_GAP_BLE_SCAN_RESULT_EVT) {
     if (param->scan_rst.search_evt == ESP_GAP_SEARCH_INQ_RES_EVT) on_advert(param->scan_rst);
-    if (param->scan_rst.search_evt == ESP_GAP_SEARCH_INQ_CMPL_EVT && !gatt.busy) esp_ble_gap_start_scanning(0);
+    if (param->scan_rst.search_evt == ESP_GAP_SEARCH_INQ_CMPL_EVT && !gatt.busy) resume_scanning();
   } else if (event == ESP_GAP_BLE_SCAN_STOP_COMPLETE_EVT) {
     GattLock lock;
     if (gatt.busy && !gatt.closing && gatt.attempt == 0) open_gatt();
@@ -1094,6 +1118,7 @@ struct Governor {
   uint32_t probe_frames = 0;
   uint32_t last_delivered = 0;
   uint16_t climbed = 0;
+  uint8_t failed_climbs = 0;
   bool paused = false;
 
   void restart_probe(uint32_t now) {
@@ -1112,6 +1137,7 @@ struct Governor {
 
   void change_wanted(uint16_t rate) {
     wanted_rate_hz = rate;
+    failed_climbs = 0;
     ease(millis(), rate_hz - climbed, RateLimit::NONE, 0);
   }
 
@@ -1123,6 +1149,7 @@ struct Governor {
     if (now - hold_started >= hold_ms) hold_ms = 0;
     if (!connected) {
       paused = true;
+      failed_climbs = 0;
       ease(now, START_RATE_HZ, RateLimit::NONE, 0);
       return;
     }
@@ -1140,9 +1167,12 @@ struct Governor {
     if (now - probe_started < PROBE_MS) return;
     const uint32_t delivered = 1000 * (csi_frames - probe_frames) / (now - probe_started);
     if (climbed && delivered < last_delivered + climbed / 4) {
-      ease(now, rate_hz - climbed, RateLimit::AIR, AIR_HOLD_MS);
+      const bool is_full = ++failed_climbs >= FAILED_CLIMBS;
+      if (is_full) failed_climbs = 0;
+      ease(now, rate_hz - climbed, is_full ? RateLimit::AIR : rate_limit, is_full ? AIR_HOLD_MS : 0);
       return;
     }
+    if (climbed) failed_climbs = 0;
     last_delivered = delivered;
     restart_probe(now);
     if (hold_ms || rate_hz >= wanted_rate_hz) return;
@@ -1194,6 +1224,9 @@ static void handle_command(const String& command) {
     inspect_bluetooth(command.substring(12, 24), command.substring(25).toInt());
   } else if (command.startsWith("INSPECT WIFI ")) {
     inspect_wifi(command.substring(13, 25), command.endsWith(" router"));
+  } else if (command == "BLE ON" || command == "BLE OFF") {
+    pause_bluetooth(command == "BLE OFF");
+    governor.change_wanted(wanted_rate_hz);
   } else if (command == "SCAN") {
     governor.paused = true;
     scan_routers();

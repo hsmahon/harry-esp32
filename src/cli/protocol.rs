@@ -158,6 +158,7 @@ pub enum Message {
     Connected { ip: String, ssid: String },
     Failed(String),
     Passive,
+    Bluetooth { is_paused: bool },
     Scan(usize),
     Router(ScannedRouter),
     WifiFrame(WifiFrame),
@@ -386,6 +387,13 @@ fn parse_event(rest: &str) -> Option<Message> {
         }
         "FAILED" => Message::Failed(detail.into()),
         "PASSIVE" => Message::Passive,
+        "BLUETOOTH" => Message::Bluetooth {
+            is_paused: match detail {
+                "ON" => false,
+                "OFF" => true,
+                _ => return None,
+            },
+        },
         _ => return None,
     })
 }
