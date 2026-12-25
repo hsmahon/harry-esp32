@@ -137,6 +137,7 @@ fn fill(file: &mut impl Read, buffer: &mut [u8]) -> io::Result<bool> {
 
 pub struct Replay {
     packets: Packets,
+    pub is_cut_short: bool,
     pub speed: f64,
     pub length: f64,
     pub now: f64,
@@ -145,6 +146,7 @@ pub struct Replay {
 impl Replay {
     pub fn new(packets: Packets, speed: f64) -> Self {
         Self {
+            is_cut_short: false,
             length: packets.back().map_or(0.0, |(time, _)| *time),
             packets,
             speed,

@@ -1616,7 +1616,15 @@ fn tags(app: &App) -> Vec<Span<'static>> {
         } else {
             label
         };
-        let text = format!(" REPLAY {time} of {} · {state} ", clock(replay.length));
+        let missing = if replay.is_cut_short {
+            " · end missing"
+        } else {
+            ""
+        };
+        let text = format!(
+            " REPLAY {time} of {} · {state}{missing} ",
+            clock(replay.length)
+        );
         tags.push(text.black().on_cyan().bold());
     }
     if app.bluetooth_paused {

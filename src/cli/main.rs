@@ -52,11 +52,12 @@ struct Args {
     mock: bool,
     #[arg(long, value_name = "FILE", conflicts_with_all = ["mock", "ssid"], help = "Play back a recording made with the r key")]
     replay: Option<PathBuf>,
-    #[arg(long, requires = "replay", conflicts_with = "report", default_value_t = 1.0, value_parser = speed, help = "Playback speed from 0.1 to 20")]
+    #[arg(long, requires = "replay", conflicts_with_all = ["report", "mock"], default_value_t = 1.0, value_parser = speed, help = "Playback speed from 0.1 to 20")]
     speed: f64,
     #[arg(
         long,
         requires = "replay",
+        conflicts_with = "mock",
         help = "Print how well motion detection matched each label, then exit"
     )]
     report: bool,
@@ -120,7 +121,8 @@ fn main() -> io::Result<()> {
     }
     app.sensitivity = args.sensitivity;
     if let Some(recording) = recording {
-        let replay = Replay::new(recording.packets, args.speed);
+        let mut replay = Replay::new(recording.packets, args.speed);
+        replay.is_cut_short = recording.is_cut_short;
         if args.report {
             let rows = recording::measure(&mut app, replay);
             print!("{}", recording::report(&rows, args.sensitivity));
@@ -128,9 +130,6 @@ fn main() -> io::Result<()> {
                 println!("The end of this recording is missing.");
             }
             return Ok(());
-        }
-        if recording.is_cut_short {
-            app.notice = "The end of this recording is missing".into();
         }
         app.replay = Some(replay);
     }
