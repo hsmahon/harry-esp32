@@ -183,6 +183,7 @@ pub struct Row {
 
 pub fn measure(app: &mut App, mut replay: Replay) -> Vec<Row> {
     let end = replay.length;
+    app.replay = Some(Replay::new(Packets::new(), replay.speed));
     let mut segments: Vec<(String, f64, Vec<Sample>)> = vec![("no label".into(), 0.0, Vec::new())];
     while replay.now <= end {
         let packets = replay.next_step();
@@ -325,6 +326,7 @@ mod tests {
         assert!(rows[0].still > 95.0 && rows[1].moving > 95.0);
         assert!((38.0..42.0).contains(&rows[0].seconds));
         assert!((45.0..55.0).contains(&rows[0].csi));
+        assert!(app.replay.is_some());
         assert!(report(&rows, 5).contains("moving"));
     }
 }
