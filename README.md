@@ -31,11 +31,11 @@ An ESP32 is a tiny computer, about the size of a stick of gum, that can hear Wi-
 
 - `src/firmware`: the software that runs on the board
 - `src/cli`: the app that runs on your computer
-- `ESP32WiFiMonitor`: a shortcut for opening the board's software in the Arduino app
+- `ESP32WiFiMonitor`: a shortcut for opening the board's software in the Arduino app, which needs ESP32 board package 2.0.17
 
 ## What you need
 
-- An **ESP32 board** (the common "ESP32 DevKit" kind)
+- An **ESP32 board**, such as the [Inland ESP32 with USB-C from Micro Center](https://www.microcenter.com/product/704601/inland-esp32-wroom-core-board-with-usb-c-wifi-bluetooth-dual-core-microcontroller-for-arduino)
 - A **USB cable that carries data**. Some cables only charge.
 - A computer running **Linux or macOS**
 - Two free tools: [Rust](https://rustup.rs), which builds the app, and [PlatformIO](https://docs.platformio.org/en/latest/core/installation/index.html), which puts the software on the board
@@ -90,11 +90,13 @@ Make the window as big as you can. Some charts only appear when there's room.
 Press `v` to switch to a second page, and `v` again to go back.
 
 - **CSI Waterfall:** each row is a quarter of a second and each column is one slice of the Wi-Fi signal. Dark means nothing changed. Movement shows up as bands of color. It only works when the board has joined your Wi-Fi.
-- **Firmware Health:** the board's temperature, memory, uptime, timing and any data it had to throw away.
+- **Firmware Health:** the board's temperature, memory, processor load, uptime, timing and any data it had to throw away.
+
+The board asks your router for up to 200 readings a second. Expect fewer to arrive, because Bluetooth shares the radio. It starts slower and speeds up only while that brings in more data, and it slows down if it gets too busy or runs low on memory. Press `-` or `+` to change the limit, up to 500.
 
 The temperature is the chip's own, not the room's. The sensor isn't calibrated, so the number can be far off. Use it to see whether the chip is warming up or cooling down. Some ESP32 chips have no working sensor, and the app says so.
 
-If you set up your board before this page existed, run `pio run -t upload` again to get the health readings.
+After you update the app, run `pio run -t upload` again so the board matches it.
 
 ## Enroll your own Bluetooth LE devices
 
@@ -127,6 +129,14 @@ doesn't link addresses for unenrolled devices; normal Bluetooth and Wi-Fi
 detection still works. To try a simulated rotation, run `espresense --mock`
 and inspect **Mock enrolled phone** in the Bluetooth list.
 
+## Tracker alerts
+
+The app recognizes AirTags and other Find My tags, AirPods, Samsung SmartTags, Tile, Chipolo and Google Find Hub tags. It shows a red alert when one has been within about 25 feet for 10 minutes and its owner doesn't seem to be around. Press `t` to dismiss it.
+
+- **It may be harmless.** A neighbor's tag, or your own while your phone is out, can set it off.
+- **Tile and Chipolo don't say whether their owner is near,** so yours will set it off too.
+- **It isn't a safety tool.** The board stays in one place, so it can't tell whether a tag is following you, and it can miss tags. Use your phone's built-in tracker alerts for that.
+
 ## How accurate are the distances?
 
 They're educated guesses. The app judges distance by how strong a signal is, and walls, furniture and people all weaken signals.
@@ -157,3 +167,9 @@ It may be too far away or already connected to your phone. Move it closer, close
 
 **Can I use this as an alarm or safety device?**
 No. It's for learning and fun, and it can miss things.
+
+---
+
+<p align="center">
+  <b>Happy Holidays 2026!</b>
+</p>

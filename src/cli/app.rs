@@ -3,9 +3,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::broadcast::{Owner, Tracker};
 use crate::irk::{read_irks, EnrolledDevice, IrkRegistry};
 use crate::protocol::{
-    parse, Advert, Csi, Finding, Health, Live, Message, ScannedRouter, Sender, WifiFrame,
+    read, Advert, Csi, Finding, Health, Live, Message, Reading, ScannedRouter, Sender, WifiFrame,
 };
 use crate::services;
 use crate::signal::{self, Estimate, MotionSensor, RangeModel, Rssi, Waterfall};
@@ -32,6 +33,11 @@ const SERIAL_WINDOW: f64 = 5.0;
 const STUCK_TEMPERATURE: f32 = 53.3;
 pub const TEMPERATURE_CHECKS: usize = 3;
 const CYCLE_PAUSE: f64 = 5.0;
+const DEFAULT_RATE: u16 = 200;
+const MAX_RATE: u16 = 500;
+const TRACKER_STAY: f64 = 600.0;
+const TRACKER_GRACE: f64 = 60.0;
+const OLD_FIRMWARE_RATE: u32 = 100;
 pub const DEFAULT_SENSITIVITY: u8 = 5;
 const DATA_TIMEOUT: f64 = 3.0;
 pub const PRESENCE_HOLD: f64 = 60.0;
@@ -70,6 +76,9 @@ pub struct Device {
     pub enrolled_as: Option<String>,
     pub previous_macs: Vec<String>,
     pub vendor_id: String,
+    pub services: Vec<String>,
+    pub category: Option<&'static str>,
+    pub tracker: Option<Tracker>,
     pub rssi: Rssi,
     pub estimate: Estimate,
     pub is_calibrated: bool,
@@ -77,6 +86,9 @@ pub struct Device {
     pub address_type: u8,
     pub accepts_connections: bool,
     level: f32,
+    tracker_heard: f64,
+    pub alone_since: Option<f64>,
+    alone_heard: f64,
     first_seen: f64,
     jump: f32,
 }
@@ -106,6 +118,22 @@ impl Device {
         self.estimate = model.estimate(self.rssi.unobstructed(), self.rssi.steady.error());
     }
 
+    fn forget_silent_tracker(&mut self, now: f64, bluetooth_resumed: f64) {
+        if now - self.alone_heard.max(bluetooth_resumed) > TRACKER_GRACE {
+            self.alone_since = None;
+        }
+    }
+
+    fn watch_tracker(&mut self, now: f64) {
+        let is_alone = self.tracker.is_some_and(|t| t.owner != Owner::Near);
+        if is_alone && self.zone() != Zone::Far {
+            self.alone_since.get_or_insert(now);
+            self.alone_heard = now;
+        } else if !is_alone {
+            self.alone_since = None;
+        }
+    }
+
     fn calibration_key(&self) -> &str {
         self.enrolled_as
             .as_deref()
@@ -133,7 +161,11 @@ impl Device {
     }
 
     pub fn kind(&self) -> &'static str {
-        self.vendor().unwrap_or("Unknown")
+        self.tracker
+            .map(|tracker| tracker.kind)
+            .or_else(|| self.vendor())
+            .or(self.category)
+            .unwrap_or("Unknown")
     }
 
     pub fn mac_address(&self) -> String {
@@ -318,10 +350,11 @@ pub struct App {
     pub sensor: MotionSensor,
     pub sensitivity: u8,
     unique_devices: HashSet<String>,
+    dismissed_trackers: HashSet<String>,
     devices: HashMap<String, Device>,
     wifi_devices: HashMap<String, WifiDevice>,
     pub now: f64,
-    pub rate_hz: u8,
+    pub rate_hz: u16,
     pub link: String,
     pub ip: Option<String>,
     pub notice: String,
@@ -376,10 +409,11 @@ impl App {
             sensor: MotionSensor::default(),
             sensitivity: DEFAULT_SENSITIVITY,
             unique_devices: HashSet::new(),
+            dismissed_trackers: HashSet::new(),
             devices: HashMap::new(),
             wifi_devices: HashMap::new(),
             now: 0.0,
-            rate_hz: 100,
+            rate_hz: DEFAULT_RATE,
             link: "waiting".into(),
             ip: None,
             live: VecDeque::new(),
@@ -429,9 +463,13 @@ impl App {
         self.send("SCAN".into());
     }
 
-    pub fn change_rate(&mut self, delta: i8) {
-        self.rate_hz = self.rate_hz.saturating_add_signed(delta).clamp(10, 100);
+    pub fn change_rate(&mut self, delta: i16) {
+        self.rate_hz = self
+            .rate_hz
+            .saturating_add_signed(delta)
+            .clamp(10, MAX_RATE);
         self.send(format!("RATE {}", self.rate_hz));
+        self.notice = format!("CSI limit: {} a second", self.rate_hz);
     }
 
     pub fn ssid(&self) -> Option<&str> {
@@ -443,10 +481,10 @@ impl App {
         self.waterfall.advance(self.now);
         let mut bytes = 0;
         while let Ok(line) = self.source.lines.try_recv() {
-            bytes += line.len() + 1;
-            match parse(&line) {
+            bytes += line.wire_size();
+            match read(&line) {
                 Some(message) => self.handle(message),
-                None => self.unreadable_lines += !line.is_empty() as u32,
+                None => self.unreadable_lines += 1,
             }
         }
         self.serial_bytes.push_back((self.now, bytes));
@@ -519,7 +557,7 @@ impl App {
         }
     }
 
-    fn wifi_device(&mut self, mac: String, rssi: i32, is_router: bool) -> &mut WifiDevice {
+    fn wifi_device(&mut self, mac: String, reading: Reading, is_router: bool) -> &mut WifiDevice {
         let now = self.now;
         let router_offset = self.router_offset;
         let measured = self.measured_distance(&mac);
@@ -543,7 +581,7 @@ impl App {
                 traffic: Traffic::default(),
             });
         device.is_router |= is_router;
-        device.rssi.push(now, rssi);
+        device.rssi.push(now, reading);
         device.locate(router_offset, measured);
         device
     }
@@ -555,7 +593,7 @@ impl App {
         let now = self.now;
         let device = self.wifi_device(
             frame.mac.clone(),
-            frame.rssi,
+            frame.reading,
             frame.sender == Sender::Router,
         );
         device.traffic.add(now, &frame);
@@ -565,7 +603,7 @@ impl App {
     }
 
     fn on_scanned_router(&mut self, scanned: ScannedRouter) {
-        let device = self.wifi_device(scanned.bssid, scanned.rssi, true);
+        let device = self.wifi_device(scanned.bssid, scanned.rssi.into(), true);
         if !scanned.ssid.is_empty() || device.ssid.is_none() {
             device.ssid = Some(scanned.ssid);
         }
@@ -666,6 +704,9 @@ impl App {
                             mac.clone_from(&advert.mac);
                         }
                     }
+                    if self.dismissed_trackers.remove(&old_mac) {
+                        self.dismissed_trackers.insert(advert.mac.clone());
+                    }
                     device.previous_macs.push(old_mac);
                     self.devices.insert(advert.mac.clone(), device);
                 }
@@ -682,22 +723,29 @@ impl App {
                 enrolled_as: None,
                 previous_macs: Vec::new(),
                 vendor_id: String::new(),
+                services: Vec::new(),
+                category: None,
+                tracker: None,
                 rssi: Rssi::default(),
                 estimate: Estimate {
                     distance: 0.0,
                     nearest: 0.0,
                     farthest: 0.0,
                 },
-                level: advert.rssi as f32,
+                level: advert.reading.rssi as f32,
                 is_calibrated: false,
                 tx_power: None,
                 address_type: advert.address_type,
                 accepts_connections: false,
+                tracker_heard: 0.0,
+                alone_since: None,
+                alone_heard: 0.0,
                 first_seen: now,
                 jump: 0.0,
             });
-        if !advert.name.is_empty() {
-            device.name = advert.name;
+        let broadcast = advert.broadcast.unwrap_or_default();
+        if !broadcast.name.is_empty() {
+            device.name = broadcast.name;
         }
         if let Some(name) = enrolled {
             if device.name.is_empty() {
@@ -705,19 +753,34 @@ impl App {
             }
             device.enrolled_as = Some(name);
         }
-        if !advert.vendor_id.is_empty() {
-            device.vendor_id = advert.vendor_id;
+        if broadcast.tracker.is_some() {
+            device.tracker = broadcast.tracker;
+            device.tracker_heard = now;
+        } else if now - device.tracker_heard > TRACKER_GRACE {
+            device.tracker = None;
         }
-        device.rssi.push(now, advert.rssi);
+        if !broadcast.vendor_id.is_empty() {
+            device.vendor_id = broadcast.vendor_id;
+        }
+        if !broadcast.services.is_empty() {
+            device.services = broadcast.services;
+        }
+        device.category = broadcast.category.or(device.category);
+        device.rssi.push(now, advert.reading);
         device.jump = (device.rssi.level - device.level).abs();
         device.level += 0.55 * (device.rssi.level - device.level);
-        device.tx_power = advert.tx_power;
+        device.tx_power = broadcast.tx_power.or(device.tx_power);
         device.accepts_connections |= advert.accepts_connections;
         device.locate(&self.calibrated);
+        device.forget_silent_tracker(now, self.bluetooth_resumed);
+        device.watch_tracker(now);
     }
 
     fn refresh(&mut self) {
         let now = self.now;
+        for device in self.devices.values_mut() {
+            device.forget_silent_tracker(now, self.bluetooth_resumed);
+        }
         self.connecting
             .take_if(|(_, started)| now - *started > BLUETOOTH_PAUSE_LIMIT);
         if self.connecting.is_some() {
@@ -807,6 +870,41 @@ impl App {
             .push_back((now, fused, is_small || fused >= MOTION_THRESHOLD));
         self.motion_history
             .retain(|(time, ..)| now - time <= PRESENCE_HOLD);
+    }
+
+    pub fn tracker_alerts(&self) -> Vec<&Device> {
+        self.devices()
+            .into_iter()
+            .filter(|device| {
+                device
+                    .alone_since
+                    .is_some_and(|since| self.now - since >= TRACKER_STAY)
+                    && self.now - device.alone_heard <= TRACKER_GRACE
+                    && !self.dismissed_trackers.contains(&device.mac)
+            })
+            .collect()
+    }
+
+    pub fn dismiss_trackers(&mut self) {
+        let macs: Vec<String> = self
+            .tracker_alerts()
+            .iter()
+            .map(|device| device.mac.clone())
+            .collect();
+        if !macs.is_empty() {
+            self.notice = "Tracker alert dismissed until its address changes".into();
+            self.dismissed_trackers.extend(macs);
+        }
+    }
+
+    pub fn board_rate(&self) -> u32 {
+        let asked = self.rate_hz as u32;
+        self.health
+            .back()
+            .map_or(asked, |(_, health)| match &health.workload {
+                Some(workload) => workload.rate_hz,
+                None => asked.min(OLD_FIRMWARE_RATE),
+            })
     }
 
     pub fn serial_bytes_per_second(&self) -> f64 {
@@ -1300,6 +1398,8 @@ fn write_calibration(data_dir: &Path, calibrated: &HashMap<String, f32>) -> std:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::Packet;
+    use crate::protocol::parse;
     use std::sync::mpsc::{channel, Receiver};
 
     fn app(wifi: Option<(String, String)>) -> (App, Receiver<String>) {
@@ -1326,7 +1426,7 @@ mod tests {
     #[test]
     fn board_is_configured_at_start_and_after_reboot() {
         let (mut app, sent) = app(Some(("Home".into(), "secret".into())));
-        let expected = ["RATE 100", "SCAN", "WIFI\tHome\tsecret"];
+        let expected = ["RATE 200", "SCAN", "WIFI\tHome\tsecret"];
         assert_eq!(sent.try_iter().collect::<Vec<_>>(), expected);
         feed(&mut app, 1.0, "BOOT");
         assert_eq!(sent.try_iter().collect::<Vec<_>>(), expected);
@@ -1680,6 +1780,109 @@ mod tests {
         assert_eq!(app.devices()[0].mac, second);
         app.cycle_distance(1);
         assert_eq!(app.bluetooth_view.selected.as_deref(), Some("aabbcc000003"));
+    }
+
+    #[test]
+    fn only_lingering_trackers_without_their_owner_raise_an_alert() {
+        let (mut app, _sent) = app(None);
+        let hear = |app: &mut App, now: f64, id: u8, rssi: i8, payload: &[u8]| {
+            app.now = now;
+            let head = [2, 0xd2, 0, 0, 0, 0, id, rssi as u8, 1, 0, 0, 1, 2];
+            let packet = Packet::Frame([&head[..], payload].concat());
+            app.handle(read(&packet).unwrap());
+        };
+        let away = [&[0x1e, 0xff, 0x4c, 0, 0x12, 0x19, 0x10][..], &[7; 24]].concat();
+        let near = [7, 0xff, 0x4c, 0, 0x12, 2, 0x10, 1];
+        for second in (0..=600).step_by(20) {
+            let now = second as f64;
+            assert!(app.tracker_alerts().is_empty());
+            hear(&mut app, now, 1, -60, &away);
+            hear(&mut app, now, 2, -60, &near);
+            hear(&mut app, now, 3, -97, &away);
+            if second > 300 {
+                hear(&mut app, now, 4, -60, &away);
+            }
+            app.refresh();
+        }
+        let macs = |app: &App| -> Vec<String> {
+            app.tracker_alerts().iter().map(|d| d.mac.clone()).collect()
+        };
+        assert_eq!(macs(&app), ["d20000000001"]);
+        assert_eq!(app.tracker_alerts()[0].kind(), "AirTag");
+        app.dismiss_trackers();
+        assert!(app.tracker_alerts().is_empty());
+        hear(&mut app, 610.0, 2, -60, &away);
+        assert!(app.tracker_alerts().is_empty());
+        for second in (620..=1200).step_by(10) {
+            assert!(!macs(&app).contains(&"d20000000002".into()));
+            hear(&mut app, second as f64, 2, -60, &away);
+        }
+        hear(&mut app, 1210.0, 2, -60, &away);
+        assert_eq!(macs(&app), ["d20000000002"]);
+        hear(&mut app, 1220.0, 2, -60, &[4, 0x16, 0x2c, 0xfe, 1]);
+        assert_eq!(macs(&app), ["d20000000002"]);
+        hear(&mut app, 1230.0, 2, -60, &near);
+        assert!(app.tracker_alerts().is_empty());
+        assert_eq!(app.devices["d20000000002"].alone_since, None);
+    }
+
+    #[test]
+    fn a_long_silence_restarts_the_tracker_timer() {
+        let (mut app, _sent) = app(None);
+        let payload = [5, 0x09, b'T', b'i', b'l', b'e', 4, 0x16, 0xed, 0xfe, 2];
+        let head = [2, 0xd2, 0, 0, 0, 0, 1, -60i8 as u8, 1, 0, 0, 1, 2];
+        let packet = Packet::Frame([&head[..], &payload].concat());
+        let hear = |app: &mut App, now: f64| {
+            app.now = now;
+            app.refresh();
+            app.handle(read(&packet).unwrap());
+        };
+        for now in [10.0, 40.0, 290.0, 540.0, 790.0] {
+            hear(&mut app, now);
+            assert!(app.tracker_alerts().is_empty());
+        }
+        assert_eq!(app.devices["d20000000001"].alone_since, Some(790.0));
+        let inspect = |app: &mut App, from: u32, to: u32| {
+            app.connecting = Some(("aabbcc112233".into(), from as f64));
+            for second in from..to {
+                app.now = second as f64;
+                app.refresh();
+            }
+            app.connecting = None;
+        };
+        inspect(&mut app, 800, 880);
+        hear(&mut app, 890.0);
+        assert_eq!(app.devices["d20000000001"].alone_since, Some(790.0));
+        inspect(&mut app, 1100, 1105);
+        hear(&mut app, 1110.0);
+        assert_eq!(app.devices["d20000000001"].alone_since, Some(1110.0));
+    }
+
+    #[test]
+    fn dismissed_trackers_stay_dismissed_when_an_enrolled_address_rotates() {
+        let (mut app, _sent) = app(None);
+        let irk = [0x12; 16];
+        app.enroll(EnrolledDevice {
+            name: "Keys".into(),
+            irk,
+        });
+        let first = crate::irk::generate_rpa(&irk, [0, 1, 2]);
+        let second = crate::irk::generate_rpa(&irk, [0, 3, 4]);
+        app.dismissed_trackers.insert(first.clone());
+        feed(&mut app, 1.0, &format!("BLE,1,{first},-60,127,1,1,,"));
+        feed(&mut app, 2.0, &format!("BLE,1,{second},-60,127,1,1,,"));
+        assert!(app.dismissed_trackers.contains(&second));
+    }
+
+    #[test]
+    fn old_firmware_shows_the_rate_it_can_reach() {
+        let (mut app, _sent) = app(None);
+        assert_eq!(app.board_rate(), 200);
+        let line = "HEALTH,5000,48.0,power on,240,90000,80000,60000,300000,12,5000,10010,850,3,32,1,2,64,0,4,64,7";
+        feed(&mut app, 1.0, line);
+        assert_eq!(app.board_rate(), 100);
+        feed(&mut app, 2.0, &format!("{line},70,5,180,2"));
+        assert_eq!(app.board_rate(), 180);
     }
 
     #[test]

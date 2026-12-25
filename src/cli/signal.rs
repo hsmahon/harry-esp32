@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::protocol::{active_subcarriers, Csi, Live, SUBCARRIERS};
+use crate::protocol::{active_subcarriers, Csi, Live, Reading, SUBCARRIERS};
 
 const HISTORY: usize = 12;
 const MOTION_WINDOW_MS: u32 = 2000;
@@ -45,6 +45,7 @@ pub fn score(value: f32) -> u8 {
 const DRIFT_PER_SECOND: f32 = 0.5;
 const READING_VARIANCE: f32 = 25.0;
 const SURPRISE_DB: f32 = 8.0;
+const SHARED_FADING: f32 = 0.3;
 
 #[derive(Default)]
 pub struct Smoother {
@@ -59,14 +60,18 @@ impl Smoother {
         self.variance.sqrt()
     }
 
-    fn push(&mut self, now: f64, reading: f32) {
+    fn push(&mut self, now: f64, reading: impl Into<Reading>) {
+        let reading = reading.into();
+        let level = reading.rssi as f32;
+        let reading_variance =
+            READING_VARIANCE * (SHARED_FADING + (1.0 - SHARED_FADING) / reading.count as f32);
         if self.variance == 0.0 {
-            (self.level, self.variance, self.time) = (reading, READING_VARIANCE, now);
+            (self.level, self.variance, self.time) = (level, reading_variance, now);
             return;
         }
         self.variance += DRIFT_PER_SECOND * (now - self.time) as f32;
         self.time = now;
-        let difference = reading - self.level;
+        let difference = level - self.level;
         self.surprises = match difference {
             d if d >= SURPRISE_DB => self.surprises.max(0) + 1,
             d if d <= -SURPRISE_DB => self.surprises.min(0) - 1,
@@ -78,9 +83,9 @@ impl Smoother {
         }
         let fading = difference <= -SURPRISE_DB && !moved;
         let noise = if fading {
-            4.0 * READING_VARIANCE
+            4.0 * reading_variance
         } else {
-            READING_VARIANCE
+            reading_variance
         };
         let gain = self.variance / (self.variance + noise);
         self.level += gain * difference;
@@ -157,7 +162,7 @@ impl RangeModel {
 #[derive(Default)]
 pub struct Rssi {
     pub steady: Smoother,
-    history: VecDeque<(f64, f32)>,
+    history: VecDeque<(f64, f32, f32)>,
     pub level: f32,
     pub jitter: f32,
     pub samples: usize,
@@ -165,14 +170,16 @@ pub struct Rssi {
 }
 
 impl Rssi {
-    pub fn push(&mut self, now: f64, rssi: i32) {
+    pub fn push(&mut self, now: f64, reading: impl Into<Reading>) {
+        let reading = reading.into();
         if self.history.len() == HISTORY {
             self.history.pop_front();
         }
-        self.history.push_back((now, rssi as f32));
+        self.history
+            .push_back((now, reading.rssi as f32, reading.spread));
         self.samples += 1;
         self.last_seen = now;
-        self.steady.push(now, rssi as f32);
+        self.steady.push(now, reading);
         (self.level, self.jitter) = without_fades(&self.values());
     }
 
@@ -180,8 +187,8 @@ impl Rssi {
         let mut recent: Vec<f32> = self
             .history
             .iter()
-            .filter(|(time, _)| self.last_seen - time <= 30.0)
-            .map(|(_, rssi)| *rssi)
+            .filter(|(time, ..)| self.last_seen - time <= 30.0)
+            .flat_map(|(_, rssi, spread)| [rssi - spread, rssi + spread])
             .collect();
         recent.sort_by(f32::total_cmp);
         recent.get(recent.len() * 4 / 5).copied().unwrap_or(-127.0)
@@ -204,8 +211,8 @@ impl Rssi {
         let recent: Vec<f32> = self
             .history
             .iter()
-            .filter(|(time, _)| now - time <= 1.5)
-            .map(|(_, rssi)| *rssi)
+            .filter(|(time, ..)| now - time <= 1.5)
+            .map(|(_, rssi, _)| *rssi)
             .collect();
         if recent.len() >= 3 {
             deviation(&recent)
@@ -215,7 +222,7 @@ impl Rssi {
     }
 
     fn values(&self) -> Vec<f32> {
-        self.history.iter().map(|(_, rssi)| *rssi).collect()
+        self.history.iter().map(|(_, rssi, _)| *rssi).collect()
     }
 }
 
@@ -500,14 +507,47 @@ mod tests {
     fn smoother_ignores_single_fades_but_follows_real_movement() {
         let mut smoother = Smoother::default();
         for i in 0..40 {
-            smoother.push(i as f64 * 0.5, -80.0);
+            smoother.push(i as f64 * 0.5, -80);
         }
-        smoother.push(20.0, -100.0);
+        smoother.push(20.0, -100);
         assert!(smoother.level > -82.0, "{}", smoother.level);
         for i in 0..5 {
-            smoother.push(20.5 + i as f64 * 0.5, -60.0);
+            smoother.push(20.5 + i as f64 * 0.5, -60);
         }
         assert!(smoother.level > -65.0, "{}", smoother.level);
+    }
+
+    #[test]
+    fn summaries_of_more_readings_are_trusted_more() {
+        let error = |count| {
+            let mut smoother = Smoother::default();
+            for i in 0..10 {
+                let reading = Reading {
+                    rssi: -70,
+                    count,
+                    spread: 3.0,
+                };
+                smoother.push(i as f64 * 0.25, reading);
+            }
+            smoother.error()
+        };
+        assert!(error(4) < 0.9 * error(1), "{} {}", error(4), error(1));
+        assert!(error(400) > 0.5 * error(1));
+    }
+
+    #[test]
+    fn unobstructed_level_survives_averaging() {
+        let (mut single, mut summarized) = (Rssi::default(), Rssi::default());
+        for i in 0..12 {
+            single.push(i as f64 * 0.125, if i % 2 == 0 { -76 } else { -70 });
+            let summary = Reading {
+                rssi: -73,
+                count: 2,
+                spread: 3.0,
+            };
+            summarized.push(i as f64 * 0.25, summary);
+        }
+        assert_eq!(single.unobstructed(), summarized.unobstructed());
     }
 
     #[test]
