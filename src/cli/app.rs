@@ -118,10 +118,13 @@ impl Device {
         self.estimate = model.estimate(self.rssi.unobstructed(), self.rssi.steady.error());
     }
 
-    fn watch_tracker(&mut self, now: f64, bluetooth_resumed: f64) {
+    fn forget_silent_tracker(&mut self, now: f64, bluetooth_resumed: f64) {
         if now - self.alone_heard.max(bluetooth_resumed) > TRACKER_GRACE {
             self.alone_since = None;
         }
+    }
+
+    fn watch_tracker(&mut self, now: f64) {
         let is_alone = self.tracker.is_some_and(|t| t.owner != Owner::Near);
         if is_alone && self.zone() != Zone::Far {
             self.alone_since.get_or_insert(now);
@@ -769,11 +772,15 @@ impl App {
         device.tx_power = broadcast.tx_power.or(device.tx_power);
         device.accepts_connections |= advert.accepts_connections;
         device.locate(&self.calibrated);
-        device.watch_tracker(now, self.bluetooth_resumed);
+        device.forget_silent_tracker(now, self.bluetooth_resumed);
+        device.watch_tracker(now);
     }
 
     fn refresh(&mut self) {
         let now = self.now;
+        for device in self.devices.values_mut() {
+            device.forget_silent_tracker(now, self.bluetooth_resumed);
+        }
         self.connecting
             .take_if(|(_, started)| now - *started > BLUETOOTH_PAUSE_LIMIT);
         if self.connecting.is_some() {
@@ -1835,9 +1842,20 @@ mod tests {
             assert!(app.tracker_alerts().is_empty());
         }
         assert_eq!(app.devices["d20000000001"].alone_since, Some(790.0));
-        app.bluetooth_resumed = 880.0;
+        let inspect = |app: &mut App, from: u32, to: u32| {
+            app.connecting = Some(("aabbcc112233".into(), from as f64));
+            for second in from..to {
+                app.now = second as f64;
+                app.refresh();
+            }
+            app.connecting = None;
+        };
+        inspect(&mut app, 800, 880);
         hear(&mut app, 890.0);
         assert_eq!(app.devices["d20000000001"].alone_since, Some(790.0));
+        inspect(&mut app, 1100, 1105);
+        hear(&mut app, 1110.0);
+        assert_eq!(app.devices["d20000000001"].alone_since, Some(1110.0));
     }
 
     #[test]
