@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <algorithm>
+#include <atomic>
 #include <esp_bt.h>
 #include <esp_bt_main.h>
 #include <esp_coexist.h>
@@ -18,6 +19,11 @@ constexpr size_t CSI_LEN = 128;
 constexpr uint32_t RECONNECT_MS = 15000;
 constexpr uint32_t HOP_MS = 4000;
 constexpr uint32_t LIVE_MS = 100;
+constexpr uint32_t HEALTH_MS = 1000;
+constexpr uint32_t CSI_PAUSE_US = 1000000;
+constexpr size_t CSI_QUEUE_SIZE = 32;
+constexpr size_t BLE_QUEUE_SIZE = 64;
+constexpr size_t WIFI_QUEUE_SIZE = 64;
 constexpr uint32_t BLE_REPEAT_MS = 250;
 constexpr uint32_t WIFI_REPEAT_MS = 250;
 constexpr uint32_t INSPECT_TIMEOUT_MS = 100000;
@@ -34,6 +40,17 @@ struct LiveStats {
   uint32_t ctrl = 0;
   int32_t rssi_sum = 0;
   int8_t max_rssi = -127;
+};
+
+struct CsiTiming {
+  uint32_t gaps = 0;
+  uint64_t sum_us = 0;
+  uint64_t sum_squares = 0;
+};
+
+struct QueueHealth {
+  std::atomic<uint32_t> dropped{0};
+  uint32_t peak = 0;
 };
 
 struct CsiFrame {
@@ -118,6 +135,11 @@ static QueueHandle_t csi_queue;
 static QueueHandle_t ble_queue;
 static QueueHandle_t wifi_queue;
 static LiveStats live_stats;
+static CsiTiming csi_timing;
+static QueueHealth csi_health;
+static QueueHealth ble_health;
+static QueueHealth wifi_health;
+static uint32_t slowest_loop_ms = 0;
 static portMUX_TYPE stats_mux = portMUX_INITIALIZER_UNLOCKED;
 static RepeatFilter ble_filter(BLE_REPEAT_MS);
 static RepeatFilter wifi_filter(WIFI_REPEAT_MS);
@@ -139,6 +161,10 @@ extern "C" bool btInUse() {
 
 static bool has_elapsed(uint32_t now, uint32_t since, uint32_t limit) {
   return static_cast<int32_t>(now - since) > static_cast<int32_t>(limit);
+}
+
+static void enqueue(QueueHandle_t queue, const void* item, QueueHealth& health) {
+  if (xQueueSend(queue, item, 0) != pdTRUE) health.dropped++;
 }
 
 static void to_hex(const uint8_t* data, size_t length, char* out) {
@@ -228,11 +254,25 @@ static void on_packet(void* buffer, wifi_promiscuous_pkt_type_t type) {
   memcpy(frame.network, network, sizeof(frame.network));
   frame.rssi = rssi;
   frame.channel = packet->rx_ctrl.channel;
-  xQueueSend(wifi_queue, &frame, 0);
+  enqueue(wifi_queue, &frame, wifi_health);
+}
+
+static void time_csi() {
+  static uint32_t previous_us = 0;
+  const uint32_t now_us = micros();
+  const uint32_t gap = now_us - previous_us;
+  previous_us = now_us;
+  if (gap > CSI_PAUSE_US) return;
+  portENTER_CRITICAL(&stats_mux);
+  csi_timing.gaps++;
+  csi_timing.sum_us += gap;
+  csi_timing.sum_squares += static_cast<uint64_t>(gap) * gap;
+  portEXIT_CRITICAL(&stats_mux);
 }
 
 static void on_csi(void*, wifi_csi_info_t* info) {
   if (info->len < CSI_LEN || memcmp(info->mac, router_mac, sizeof(router_mac)) != 0) return;
+  time_csi();
   CsiFrame frame;
   frame.ms = millis();
   frame.channel = info->rx_ctrl.channel;
@@ -240,7 +280,7 @@ static void on_csi(void*, wifi_csi_info_t* info) {
   frame.noise_floor = info->rx_ctrl.noise_floor;
   frame.first_word_invalid = info->first_word_invalid;
   memcpy(frame.iq, info->buf, CSI_LEN);
-  xQueueSend(csi_queue, &frame, 0);
+  enqueue(csi_queue, &frame, csi_health);
 }
 
 static void on_advert(esp_ble_gap_cb_param_t::ble_scan_result_evt_param& result) {
@@ -271,7 +311,7 @@ static void on_advert(esp_ble_gap_cb_param_t::ble_scan_result_evt_param& result)
   if (vendor && length >= 25 && memcmp(vendor, ibeacon, sizeof(ibeacon)) == 0) {
     advert.tx_power = static_cast<int8_t>(vendor[24]);
   }
-  xQueueSend(ble_queue, &advert, 0);
+  enqueue(ble_queue, &advert, ble_health);
 }
 
 struct GattService {
@@ -1034,7 +1074,47 @@ static void send_live(uint32_t now) {
                 connected ? WiFi.RSSI() : -127, stats.mgmt, stats.data, stats.ctrl);
 }
 
+static const char* reset_name(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_EXT: return "reset pin";
+    case ESP_RST_SW: return "software";
+    case ESP_RST_PANIC: return "crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_BROWNOUT: return "low voltage";
+    default: return "unknown";
+  }
+}
+
+static void send_health(uint32_t now) {
+  static uint32_t sent_at = 0;
+  if (now - sent_at < HEALTH_MS) return;
+  sent_at = now;
+  portENTER_CRITICAL(&stats_mux);
+  const CsiTiming timing = csi_timing;
+  csi_timing = CsiTiming();
+  portEXIT_CRITICAL(&stats_mux);
+  const double gap = timing.gaps ? static_cast<double>(timing.sum_us) / timing.gaps : 0;
+  const double variance = timing.gaps ? static_cast<double>(timing.sum_squares) / timing.gaps - gap * gap : 0;
+  Serial.printf("HEALTH,%u,%.1f,%s,%u,%u,%u,%u,%u,%u,%u,%.0f,%.0f,%u,%u,%u,%u,%u,%u,%u,%u,%u\n", now, temperatureRead(),
+                reset_name(esp_reset_reason()), ESP.getCpuFreqMHz(), ESP.getFreeHeap(), ESP.getMinFreeHeap(),
+                ESP.getMaxAllocHeap(), ESP.getHeapSize(), slowest_loop_ms, uxTaskGetStackHighWaterMark(nullptr), gap,
+                sqrt(std::max(variance, 0.0)), csi_health.peak, CSI_QUEUE_SIZE, csi_health.dropped.load(),
+                ble_health.peak, BLE_QUEUE_SIZE, ble_health.dropped.load(), wifi_health.peak, WIFI_QUEUE_SIZE,
+                wifi_health.dropped.load());
+  csi_health.peak = ble_health.peak = wifi_health.peak = slowest_loop_ms = 0;
+}
+
+static void note_depth(QueueHandle_t queue, QueueHealth& health) {
+  health.peak = std::max<uint32_t>(health.peak, uxQueueMessagesWaiting(queue));
+}
+
 static void send_queued() {
+  note_depth(csi_queue, csi_health);
+  note_depth(ble_queue, ble_health);
+  note_depth(wifi_queue, wifi_health);
   char mac[13];
   CsiFrame csi;
   while (xQueueReceive(csi_queue, &csi, 0)) {
@@ -1065,9 +1145,9 @@ void setup() {
   Serial.setTxBufferSize(4096);
   Serial.begin(SERIAL_BAUD);
   gatt_mutex = xSemaphoreCreateRecursiveMutex();
-  csi_queue = xQueueCreate(32, sizeof(CsiFrame));
-  ble_queue = xQueueCreate(64, sizeof(BleAdvert));
-  wifi_queue = xQueueCreate(64, sizeof(WifiFrame));
+  csi_queue = xQueueCreate(CSI_QUEUE_SIZE, sizeof(CsiFrame));
+  ble_queue = xQueueCreate(BLE_QUEUE_SIZE, sizeof(BleAdvert));
+  wifi_queue = xQueueCreate(WIFI_QUEUE_SIZE, sizeof(WifiFrame));
   WiFi.persistent(false);
   WiFi.setAutoReconnect(false);
   WiFi.setMinSecurity(WIFI_AUTH_WPA_PSK);
@@ -1083,11 +1163,16 @@ void setup() {
 }
 
 void loop() {
+  static uint32_t looped_at = millis();
+  const uint32_t started = millis();
+  slowest_loop_ms = std::max(slowest_loop_ms, started - looped_at);
+  looped_at = started;
   read_commands();
   const uint32_t now = millis();
   update_connection(now);
   hop_channel(now);
   send_live(now);
+  send_health(now);
   send_queued();
   watch_gatt(now);
   collect_scan();

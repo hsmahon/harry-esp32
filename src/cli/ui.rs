@@ -5,20 +5,298 @@ use crate::app::{
     ActiveTable, App, Inspection, Status, Zone, DEVICE_TIMEOUT, METERS_PER_FOOT, MOTION_THRESHOLD,
     PRESENCE_HOLD, ROOM_FEET, SMALL_THRESHOLD, TRAFFIC_HISTORY,
 };
-use crate::protocol::{active_subcarriers, is_guard, SUBCARRIERS};
+use crate::protocol::{active_subcarriers, is_guard, Health, Queue, SUBCARRIERS};
 use crate::services;
-use crate::signal::{mean, median, Estimate, Rssi};
+use crate::signal::{mean, median, Estimate, Rssi, WATERFALL_STEP};
+use crate::source::BAUD;
 use crate::vendors;
 use crate::view::View;
 
 const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-const BLUETOOTH_RADAR_FEET: f32 = 50.0;
-const WIFI_RADAR_FEET: f32 = 100.0;
 const MAX_FEET: f32 = 200.0;
 const MIN_NAME_WIDTH: u16 = 12;
 const FULL_HEIGHT: u16 = 51;
+const SIDE_WIDTH: u16 = 34;
+const MIN_WIDTH_BESIDE_SIDE: u16 = 77;
+const ROOMY_WIDTH_BESIDE_SIDE: u16 = 89;
+
+const WATERFALL_LABEL: u16 = 6;
+const HEALTH_WIDTH: u16 = 54;
+const HEALTH_TIMEOUT: f64 = 3.0;
+const WEAKER: [u8; 6] = [233, 17, 18, 20, 27, 45];
+const STRONGER: [u8; 6] = [233, 52, 88, 160, 208, 226];
+const CHANGE_PER_COLOR: f32 = 0.06;
+const STUCK_TEMPERATURE: f32 = 53.3;
+const LOW_MEMORY: u32 = 20_000;
 
 pub fn draw(frame: &mut Frame, app: &App) {
+    if app.show_signals {
+        draw_signals(frame, app);
+    } else {
+        draw_dashboard(frame, app);
+    }
+}
+
+fn draw_signals(frame: &mut Frame, app: &App) {
+    let [banner, body, footer] = Layout::vertical([
+        Constraint::Length(8),
+        Constraint::Fill(1),
+        Constraint::Length(2),
+    ])
+    .areas(frame.area());
+    let smallest_waterfall = SUBCARRIERS as u16 + WATERFALL_LABEL + 4;
+    let [waterfall, health] = if body.width > smallest_waterfall + HEALTH_WIDTH {
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(HEALTH_WIDTH)])
+            .spacing(1)
+            .areas(body)
+    } else {
+        Layout::vertical([Constraint::Fill(1); 2]).areas(body)
+    };
+    draw_banner(frame, banner, app);
+    draw_waterfall(frame, waterfall, app);
+    draw_health(frame, health, app);
+    let keys = "v dashboard · s scan · [ ] sensitivity · +/- rate · q quit";
+    let lines = vec![Line::from(app.notice.as_str().cyan()), keys.dim().into()];
+    frame.render_widget(Paragraph::new(lines).centered(), footer);
+}
+
+fn change_color(subcarrier: usize, change: Option<f32>) -> Color {
+    let Some(change) = change.filter(|_| !is_guard(subcarrier)) else {
+        return Color::Reset;
+    };
+    let colors = if change < 0.0 { WEAKER } else { STRONGER };
+    let level = (change.abs() / CHANGE_PER_COLOR) as usize;
+    Color::Indexed(colors[level.min(colors.len() - 1)])
+}
+
+fn draw_waterfall(frame: &mut Frame, area: Rect, app: &App) {
+    let block = panel("CSI Waterfall · change from usual, newest at the top");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if !app.waterfall.has_data() {
+        frame.render_widget(
+            "Waiting for CSI. Join a 2.4 GHz network with --ssid.".dim(),
+            inner,
+        );
+        return;
+    }
+    let height = inner.height.saturating_sub(2) as usize;
+    let scale = (inner.width.saturating_sub(WATERFALL_LABEL) as usize / SUBCARRIERS).clamp(1, 3);
+    let rows = app.waterfall.changes(2 * height);
+    let color =
+        |row: usize, k: usize| change_color(k, rows.get(row).copied().flatten().map(|row| row[k]));
+    let mut lines: Vec<Line> = (0..height)
+        .map(|y| {
+            let label = match y {
+                0 => "now".into(),
+                y if y % 4 == 0 => format!("-{:.0}s", (2 * y) as f64 * WATERFALL_STEP),
+                _ => String::new(),
+            };
+            let cells = (0..SUBCARRIERS).map(|k| {
+                let (upper, lower) = (color(2 * y, k), color(2 * y + 1, k));
+                let (half, style) = match (upper, lower) {
+                    (Color::Reset, Color::Reset) => (" ", Style::new()),
+                    (Color::Reset, _) => ("▄", Style::new().fg(lower)),
+                    _ => ("▀", Style::new().fg(upper).bg(lower)),
+                };
+                Span::styled(half.repeat(scale), style)
+            });
+            std::iter::once(format!("{label:<6}").dim())
+                .chain(cells)
+                .collect()
+        })
+        .collect();
+    let axis: String = (0..SUBCARRIERS)
+        .step_by(8)
+        .map(|k| format!("{k:<width$}", width = 8 * scale))
+        .collect();
+    lines.push(format!("      {axis}").dim().into());
+    let swatch = |color: &u8| Span::styled("██", Color::Indexed(*color));
+    lines.push(
+        std::iter::once("      weaker ".dim())
+            .chain(WEAKER.iter().rev().map(swatch))
+            .chain(STRONGER.iter().skip(1).map(swatch))
+            .chain([" stronger · blank = no data".dim()])
+            .collect(),
+    );
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn uptime(ms: u32) -> String {
+    let seconds = ms / 1000;
+    let (hours, minutes) = (seconds / 3600, seconds / 60 % 60);
+    if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m {}s", seconds % 60)
+    }
+}
+
+fn warn_if(text: String, is_bad: bool) -> Line<'static> {
+    if is_bad {
+        text.yellow().bold().into()
+    } else {
+        text.into()
+    }
+}
+
+fn has_working_sensor(app: &App) -> bool {
+    app.health
+        .iter()
+        .any(|(_, h)| (h.temperature - STUCK_TEMPERATURE).abs() >= 0.05)
+}
+
+fn draw_health_summary(frame: &mut Frame, area: Rect, app: &App) {
+    let title = "ESP32 Health · v for more";
+    let (Some((_, first)), Some((time, health))) = (app.health.front(), app.health.back()) else {
+        let text = "No health reports yet. If this stays, update the board: pio run -t upload";
+        let waiting = Paragraph::new(text.dim())
+            .wrap(Wrap { trim: true })
+            .block(panel(title));
+        frame.render_widget(waiting, area);
+        return;
+    };
+    let is_late = app.now - time > HEALTH_TIMEOUT;
+    let lost = |h: &Health| h.csi.dropped + h.bluetooth.dropped + h.wifi.dropped;
+    let recently_lost = lost(health).saturating_sub(lost(first));
+    let temperature = if has_working_sensor(app) {
+        let celsius = health.temperature;
+        format!("~{celsius:.0}°C · {:.0}°F", celsius * 1.8 + 32.0).into()
+    } else {
+        "no sensor".dim().into()
+    };
+    let pairs = vec![
+        ("Chip temp", temperature),
+        (
+            "Free memory",
+            warn_if(
+                format!("{} KB", health.free_memory / 1024),
+                health.lowest_memory < LOW_MEMORY,
+            ),
+        ),
+        (
+            "Uptime",
+            if is_late {
+                warn_if(format!("silent for {:.0}s", app.now - time), true)
+            } else {
+                uptime(health.uptime_ms).into()
+            },
+        ),
+        (
+            "Lost readings",
+            warn_if(format!("{recently_lost} in 60s"), recently_lost > 0),
+        ),
+        (
+            "Slowest loop",
+            format!("{} ms", health.slowest_loop_ms).into(),
+        ),
+    ];
+    draw_pairs(frame, area, title, pairs);
+}
+
+fn draw_health(frame: &mut Frame, area: Rect, app: &App) {
+    let title = "Firmware Health";
+    let (Some((_, first)), Some((time, health))) = (app.health.front(), app.health.back()) else {
+        let text = "No health reports yet. If other data is arriving, the board needs the new software: pio run -t upload";
+        let waiting = Paragraph::new(text.dim())
+            .wrap(Wrap { trim: true })
+            .block(panel(title));
+        frame.render_widget(waiting, area);
+        return;
+    };
+    let age = app.now - time;
+    let temperatures: Vec<f32> = app.health.iter().map(|(_, h)| h.temperature).collect();
+    let is_stuck = !has_working_sensor(app);
+    let celsius = health.temperature;
+    let temperature = if is_stuck {
+        "no working sensor".dim().into()
+    } else {
+        format!(
+            "~{celsius:.0}°C · {:.0}°F, uncalibrated",
+            celsius * 1.8 + 32.0
+        )
+        .into()
+    };
+    let trend = if is_stuck {
+        String::new()
+    } else {
+        sparkline(&temperatures, 20)
+    };
+    let kilobytes = |bytes: u32| format!("{} KB", bytes / 1024);
+    let queue = |now: &Queue, before: &Queue| {
+        let recent = now.dropped.saturating_sub(before.dropped);
+        let text = format!(
+            "{}/{} · lost {} ({recent} in 60s)",
+            now.peak, now.size, now.dropped
+        );
+        warn_if(text, recent > 0)
+    };
+    let timing = if health.csi_gap_us > 0.0 {
+        format!(
+            "every {:.1} ms ± {:.1}",
+            health.csi_gap_us / 1000.0,
+            health.csi_jitter_us / 1000.0
+        )
+        .into()
+    } else {
+        "no CSI".dim().into()
+    };
+    let serial = app.serial_bytes_per_second();
+    let serial_percent = serial / (BAUD as f64 / 10.0) * 100.0;
+    let used = 100 - 100 * health.free_memory as u64 / health.total_memory.max(1) as u64;
+    let pairs = vec![
+        (
+            "Last report",
+            warn_if(format!("{age:.0}s ago"), age > HEALTH_TIMEOUT),
+        ),
+        ("Chip temperature", temperature),
+        ("Temperature, 60s", trend.into()),
+        ("Uptime", uptime(health.uptime_ms).into()),
+        (
+            "Last restart",
+            warn_if(
+                health.reset.clone(),
+                matches!(health.reset.as_str(), "crash" | "watchdog" | "low voltage"),
+            ),
+        ),
+        ("CPU clock", format!("{} MHz", health.cpu_mhz).into()),
+        (
+            "Free memory",
+            format!("{} · {used}% used", kilobytes(health.free_memory)).into(),
+        ),
+        (
+            "Lowest free memory",
+            warn_if(
+                kilobytes(health.lowest_memory),
+                health.lowest_memory < LOW_MEMORY,
+            ),
+        ),
+        ("Largest free block", kilobytes(health.largest_block).into()),
+        (
+            "Main loop free stack",
+            format!("{} bytes", health.free_stack).into(),
+        ),
+        (
+            "Slowest loop",
+            format!("{} ms", health.slowest_loop_ms).into(),
+        ),
+        ("CSI timing", timing),
+        ("CSI queue", queue(&health.csi, &first.csi)),
+        ("BLE queue", queue(&health.bluetooth, &first.bluetooth)),
+        ("Wi-Fi queue", queue(&health.wifi, &first.wifi)),
+        (
+            "USB serial",
+            warn_if(
+                format!("{}/s · {serial_percent:.0}% full", data_size(serial)),
+                serial_percent >= 85.0,
+            ),
+        ),
+        ("Unreadable lines", app.unreadable_lines.to_string().into()),
+    ];
+    draw_pairs(frame, area, title, pairs);
+}
+
+fn draw_dashboard(frame: &mut Frame, app: &App) {
     let show_radar = frame.area().height >= FULL_HEIGHT;
     let [banner, stats, radar_row, tables, footer] = Layout::vertical([
         Constraint::Length(8),
@@ -31,6 +309,17 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let [wifi, right] = Layout::horizontal([Constraint::Percentage(33), Constraint::Fill(1)])
         .spacing(1)
         .areas(stats);
+    let show_side = right.width > MIN_WIDTH_BESIDE_SIDE + SIDE_WIDTH;
+    let side_width = right
+        .width
+        .saturating_sub(ROOMY_WIDTH_BESIDE_SIDE + 1)
+        .clamp(SIDE_WIDTH, 48);
+    let [right, side] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(if show_side { side_width } else { 0 }),
+    ])
+    .spacing(show_side as u16)
+    .areas(right);
     let [scores, subcarriers] =
         Layout::vertical([Constraint::Length(10), Constraint::Fill(1)]).areas(right);
     let [motion, bluetooth] = Layout::horizontal([Constraint::Fill(1); 2])
@@ -45,41 +334,54 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_bluetooth(frame, bluetooth, app);
     draw_motion(frame, motion, app);
     draw_subcarriers(frame, subcarriers, app);
+    let wifi: Vec<Ranged> = app
+        .wifi_devices()
+        .into_iter()
+        .map(|d| Ranged {
+            mac: &d.mac,
+            label: app.wifi_label(d),
+            estimate: &d.estimate,
+            style: wifi_style(d.is_router),
+            is_selected: is_selected(app, ActiveTable::Wifi, &d.mac),
+        })
+        .collect();
+    let bluetooth: Vec<Ranged> = app
+        .devices()
+        .into_iter()
+        .map(|d| Ranged {
+            mac: &d.mac,
+            label: d.label(),
+            estimate: &d.estimate,
+            style: Style::new().magenta(),
+            is_selected: is_selected(app, ActiveTable::Bluetooth, &d.mac),
+        })
+        .collect();
     if show_radar {
-        let [wifi_radar, activity, bluetooth_radar] = Layout::horizontal([Constraint::Fill(1); 3])
-            .spacing(1)
-            .areas(radar_row);
-        let wifi = app.wifi_devices().into_iter().map(|d| {
-            let style = if d.is_router {
-                Style::new().cyan()
-            } else {
-                Style::new().light_green()
-            };
-            (app.wifi_label(d), d.estimate.distance, style)
-        });
-        let bluetooth = app
-            .devices()
-            .into_iter()
-            .map(|d| (d.label(), d.estimate.distance, zone_style(d.zone())));
-        draw_radar(
-            frame,
-            wifi_radar,
-            "Wi-Fi Radar",
-            WIFI_RADAR_FEET,
-            wifi.collect(),
-        );
+        let [wifi_ranges, activity, bluetooth_ranges] =
+            Layout::horizontal([Constraint::Fill(1); 3])
+                .spacing(1)
+                .areas(radar_row);
+        draw_ranges(frame, wifi_ranges, "Wi-Fi Distance · 80% range", &wifi);
         draw_activity(frame, activity, app);
-        draw_radar(
-            frame,
-            bluetooth_radar,
-            "Bluetooth Radar",
-            BLUETOOTH_RADAR_FEET,
-            bluetooth.collect(),
-        );
+        let title = "Bluetooth Distance · 80% range";
+        draw_ranges(frame, bluetooth_ranges, title, &bluetooth);
+    }
+    if show_side {
+        let [health, ranges] =
+            Layout::vertical([Constraint::Length(7), Constraint::Fill(1)]).areas(side);
+        draw_health_summary(frame, health, app);
+        let mut nearest: Vec<Ranged> = wifi.into_iter().chain(bluetooth).collect();
+        nearest.sort_by(|a, b| {
+            a.estimate
+                .distance
+                .total_cmp(&b.estimate.distance)
+                .then_with(|| a.mac.cmp(b.mac))
+        });
+        draw_ranges(frame, ranges, "Distance from ESP32 · ←→", &nearest);
     }
     draw_wifi_table(frame, wifi_table, app);
     draw_bluetooth_table(frame, bluetooth_table, app);
-    draw_footer(frame, footer, app, show_radar);
+    draw_footer(frame, footer, app, show_radar, show_side);
     if let Some(inspection) = &app.inspection {
         draw_inspection(frame, app, inspection);
     }
@@ -124,6 +426,14 @@ fn sparkline(values: &[f32], width: usize) -> String {
             }
         })
         .collect()
+}
+
+fn wifi_style(is_router: bool) -> Style {
+    if is_router {
+        Style::new().cyan()
+    } else {
+        Style::new().light_green()
+    }
 }
 
 fn zone_style(zone: Zone) -> Style {
@@ -533,23 +843,41 @@ fn draw_subcarriers(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).right_aligned(), summary);
 }
 
-fn draw_radar(
-    frame: &mut Frame,
-    area: Rect,
-    title: &str,
-    reach: f32,
-    devices: Vec<(String, f32, Style)>,
-) {
-    let inner = area.width.saturating_sub(4) as usize;
-    let label_width = (inner * 2 / 5).max(8);
-    let width = inner.saturating_sub(label_width + 9).max(8);
-    let position = |distance: f32| {
-        ((distance / METERS_PER_FOOT / reach * (width - 1) as f32).round() as usize).min(width - 1)
+struct Ranged<'a> {
+    mac: &'a str,
+    label: String,
+    estimate: &'a Estimate,
+    style: Style,
+    is_selected: bool,
+}
+
+fn is_selected(app: &App, table: ActiveTable, mac: &str) -> bool {
+    let view = match table {
+        ActiveTable::Wifi => &app.wifi_view,
+        ActiveTable::Bluetooth => &app.bluetooth_view,
     };
+    app.active == table && view.selected.as_deref() == Some(mac)
+}
+
+fn range_position(meters: f32, width: usize) -> usize {
+    let fraction = (meters / METERS_PER_FOOT).max(1.0).ln() / MAX_FEET.ln();
+    ((fraction * (width - 1) as f32).round() as usize).min(width - 1)
+}
+
+fn draw_ranges(frame: &mut Frame, area: Rect, title: &str, devices: &[Ranged]) {
+    let block = panel(title);
+    let inner = block.inner(area);
+    let inner_width = inner.width as usize;
+    let label_width = if inner_width < 46 {
+        9
+    } else {
+        inner_width * 2 / 5
+    };
+    let width = inner_width.saturating_sub(label_width + 9).max(8);
     let mut scale = vec![' '; width];
-    for tick in [0.0, reach / 2.0, reach] {
-        let label = format!("{tick:.0}'");
-        let start = position(tick * METERS_PER_FOOT).min(width - label.len());
+    for feet in [1.0, 10.0, 100.0] {
+        let label = format!("{feet:.0}'");
+        let start = range_position(feet * METERS_PER_FOOT, width).min(width - label.len());
         scale.splice(start..start + label.len(), label.chars());
     }
     let scale: String = scale.into_iter().collect();
@@ -557,24 +885,58 @@ fn draw_radar(
         format!("{:<label_width$} ", "[ESP32]").cyan().bold(),
         scale.dim(),
     ])];
-    lines.extend(devices.iter().map(|(label, distance, style)| {
-        let at = position(*distance);
-        let label: String = label.chars().take(label_width).collect();
+    let rows = (inner.height as usize).saturating_sub(1);
+    let shown = if devices.len() > rows {
+        rows.saturating_sub(1)
+    } else {
+        devices.len()
+    };
+    let selected = devices.iter().position(|device| device.is_selected);
+    let offset = selected
+        .unwrap_or(0)
+        .saturating_sub(shown / 2)
+        .min(devices.len() - shown);
+    lines.extend(devices.iter().skip(offset).take(shown).map(|device| {
+        let at = |meters| range_position(meters, width);
+        let estimate = device.estimate;
+        let (from, middle, to) = (
+            at(estimate.nearest),
+            at(estimate.distance),
+            at(estimate.farthest),
+        );
+        let label: String = device.label.chars().take(label_width).collect();
+        let (marker, style) = if device.is_selected {
+            ("◉", Style::new().yellow().bold())
+        } else {
+            ("●", device.style)
+        };
         Line::from(vec![
-            format!("{label:<label_width$} ").into(),
-            "─".repeat(at).dim(),
-            Span::styled("●", *style),
-            "─".repeat(width - 1 - at).dim(),
-            format!(" {:>7}", feet_and_inches(*distance)).into(),
+            Span::styled(
+                format!("{label:<label_width$} "),
+                if device.is_selected {
+                    style
+                } else {
+                    Style::new()
+                },
+            ),
+            "·".repeat(from).dim(),
+            Span::styled("━".repeat(middle - from), style),
+            Span::styled(marker, style),
+            Span::styled("━".repeat(to - middle), style),
+            "·".repeat(width - 1 - to).dim(),
+            format!(" {:>7}", feet_and_inches(estimate.distance)).into(),
         ])
     }));
     if devices.is_empty() {
         lines.push("nothing in range yet".dim().into());
+    } else if shown < devices.len() {
+        let text = match selected {
+            Some(index) => format!("{} of {}", index + 1, devices.len()),
+            None => format!("+{} farther away", devices.len() - shown),
+        };
+        lines.push(text.dim().into());
     }
-    frame.render_widget(
-        Paragraph::new(lines).block(panel(&format!("{title} · 0 → {reach:.0} feet"))),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn draw_activity(frame: &mut Frame, area: Rect, app: &App) {
@@ -1134,15 +1496,20 @@ fn draw_inspection(frame: &mut Frame, app: &App, inspection: &Inspection) {
     );
 }
 
-fn draw_footer(frame: &mut Frame, area: Rect, app: &App, show_radar: bool) {
-    let hint = if show_radar {
-        ""
-    } else {
-        " · make the window taller to see the radar"
+fn draw_footer(frame: &mut Frame, area: Rect, app: &App, show_radar: bool, show_side: bool) {
+    let hint = match (show_radar, show_side) {
+        (true, true) => "",
+        (false, true) => " · make the window taller to see all distances",
+        (true, false) => " · make the window wider to see board health",
+        (false, false) => " · make the window bigger to see distances and board health",
     };
     let keys = "Tab list · 1-4 sort · f filter · ↑↓ select · Enter inspect · s scan · c calibrate · [ ] sensitivity · +/- rate · q quit";
     let lines = vec![
-        Line::from(vec![app.notice.as_str().cyan(), hint.dim()]),
+        Line::from(vec![
+            "v signals · ".dim(),
+            app.notice.as_str().cyan(),
+            hint.dim(),
+        ]),
         Line::from(keys.dim()),
     ];
     frame.render_widget(Paragraph::new(lines).centered(), area);
@@ -1198,8 +1565,100 @@ mod tests {
                     assert!(screen.contains(text), "{width}x{height} is missing {text}");
                 }
             }
-            assert_eq!(screen.contains("Wi-Fi Radar"), height >= FULL_HEIGHT);
+            assert_eq!(screen.contains("Wi-Fi Distance"), height >= FULL_HEIGHT);
+            assert_eq!(screen.contains("Distance from ESP32"), width == 190);
+            assert_eq!(screen.contains("ESP32 Health"), width == 190);
         }
+        app.select(1);
+        let mut terminal = Terminal::new(TestBackend::new(190, 56)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let screen = terminal.backend().to_string();
+        println!("{screen}");
+        assert!(screen.contains('◉'));
+    }
+
+    #[test]
+    fn signals_page_shows_the_waterfall_and_health() {
+        let mut app = App::new(crate::source::mock(), None, "unused".into(), None);
+        app.show_signals = true;
+        let render = |app: &App, width, height| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            terminal.backend().to_string()
+        };
+        assert!(render(&app, 190, 56).contains("No health reports yet"));
+        for _ in 0..25 {
+            std::thread::sleep(Duration::from_millis(100));
+            app.update();
+        }
+        for (width, height) in [(190, 56), (130, 40), (80, 24), (20, 5)] {
+            let screen = render(&app, width, height);
+            println!("{screen}");
+            if width >= 130 {
+                for text in [
+                    "CSI Waterfall",
+                    "▀▀▀",
+                    "°F",
+                    "power on",
+                    "CSI queue",
+                    "/32 · lost 0 (0 in 60s)",
+                ] {
+                    assert!(screen.contains(text), "{width}x{height} is missing {text}");
+                }
+            }
+        }
+        for (_, health) in &mut app.health {
+            health.temperature = STUCK_TEMPERATURE;
+        }
+        assert!(render(&app, 190, 56).contains("no working sensor"));
+    }
+
+    #[test]
+    fn waterfall_colors_follow_the_size_of_the_change() {
+        assert_eq!(change_color(0, Some(1.0)), Color::Reset);
+        assert_eq!(change_color(5, None), Color::Reset);
+        assert_eq!(change_color(5, Some(0.01)), change_color(5, Some(-0.01)));
+        assert_eq!(change_color(5, Some(9.0)), Color::Indexed(STRONGER[5]));
+        assert_eq!(change_color(5, Some(-9.0)), Color::Indexed(WEAKER[5]));
+    }
+
+    #[test]
+    fn distance_list_scrolls_to_the_selected_device() {
+        let estimate = Estimate {
+            distance: 2.0,
+            nearest: 1.0,
+            farthest: 4.0,
+        };
+        let render = |selected: Option<usize>, height| {
+            let devices: Vec<Ranged> = (0..20)
+                .map(|i| Ranged {
+                    mac: "",
+                    label: format!("Item{i:02}"),
+                    estimate: &estimate,
+                    style: Style::new(),
+                    is_selected: selected == Some(i),
+                })
+                .collect();
+            let mut terminal = Terminal::new(TestBackend::new(34, height)).unwrap();
+            terminal
+                .draw(|frame| draw_ranges(frame, frame.area(), "Test", &devices))
+                .unwrap();
+            terminal.backend().to_string()
+        };
+        assert!(render(None, 10).contains("Item00"));
+        for index in 0..20 {
+            let screen = render(Some(index), 10);
+            assert!(screen.contains(&format!("Item{index:02}")) && screen.contains('◉'));
+            assert!(screen.contains(&format!("{} of 20", index + 1)));
+        }
+        render(Some(19), 2);
+    }
+
+    #[test]
+    fn range_scale_is_logarithmic_and_bounded() {
+        let at = |feet: f32| range_position(feet * METERS_PER_FOOT, 101);
+        assert_eq!((at(0.1), at(1.0), at(200.0), at(900.0)), (0, 0, 100, 100));
+        assert!((at(10.0) * 2).abs_diff(at(100.0)) <= 1);
     }
 
     #[test]
