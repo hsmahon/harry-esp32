@@ -25,7 +25,7 @@ const ROOMY_WIDTH_BESIDE_SIDE: u16 = 89;
 
 const WATERFALL_LABEL: u16 = 6;
 const HEALTH_WIDTH: u16 = 54;
-const HEALTH_HEIGHT: u16 = 21;
+const HEALTH_HEIGHT: u16 = 22;
 const HEALTH_TIMEOUT: f64 = 3.0;
 const WEAKER: [u8; 6] = [233, 17, 18, 20, 27, 45];
 const STRONGER: [u8; 6] = [233, 52, 88, 160, 208, 226];
@@ -152,18 +152,21 @@ fn warn_if(text: String, is_bad: bool) -> Line<'static> {
     }
 }
 
-fn csi_rate(app: &App, workload: Option<&Workload>) -> Line<'static> {
-    let limit = match workload.map(|workload| workload.limit) {
-        Some(RateLimit::Board) => " · board busy",
-        Some(RateLimit::Air) => " · Wi-Fi is full",
-        _ => "",
-    };
+fn csi_rate(app: &App) -> Line<'static> {
     format!(
-        "{:.0} received · {} asked{limit}",
+        "{:.0} received · {} asked",
         app.csi_per_second(),
         app.board_rate()
     )
     .into()
+}
+
+fn rate_limit(workload: Option<&Workload>) -> &'static str {
+    match workload.map(|workload| workload.limit) {
+        Some(RateLimit::Board) => "board is busy",
+        Some(RateLimit::Air) => "Wi-Fi is full",
+        _ => "none",
+    }
 }
 
 fn core_load(workload: &Workload) -> Line<'static> {
@@ -331,7 +334,11 @@ fn draw_health(frame: &mut Frame, area: Rect, app: &App) {
                 .as_ref()
                 .map_or("needs new software".into(), core_load),
         ),
-        ("CSI rate", csi_rate(app, health.workload.as_ref())),
+        ("CSI rate", csi_rate(app)),
+        (
+            "CSI rate held by",
+            rate_limit(health.workload.as_ref()).into(),
+        ),
         ("CSI timing", timing),
         (
             "USB serial",
@@ -1587,7 +1594,7 @@ fn notice<'a>(app: &App, usual: Vec<Span<'a>>) -> Line<'a> {
         0 => String::new(),
         count => format!(" (+{count} more)"),
     };
-    let minutes = (app.now - nearest.first_seen) / 60.0;
+    let minutes = (app.now - nearest.alone_since.unwrap_or(app.now)) / 60.0;
     Line::from(
         format!(
             " TRACKER NEARBY: {} about {} away for {minutes:.0} min, {owner}{more} · t dismiss ",

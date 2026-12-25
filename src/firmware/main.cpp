@@ -1086,54 +1086,71 @@ static void measure_load(uint32_t (&load)[2]) {
   }
 }
 
-static void ease_rate(uint16_t rate, RateLimit reason) {
-  rate_hz = std::min(wanted_rate_hz, std::max(EASED_RATE_HZ, rate));
-  rate_limit = reason;
-}
+struct Governor {
+  uint32_t hold_started = 0;
+  uint32_t hold_ms = 0;
+  uint32_t last_dropped = 0;
+  uint32_t probe_started = 0;
+  uint32_t probe_frames = 0;
+  uint32_t last_delivered = 0;
+  uint16_t climbed = 0;
+  bool paused = false;
 
-static void govern_rate(uint32_t now, uint32_t load) {
-  static uint32_t hold_until = 0;
-  static uint32_t last_dropped = 0;
-  static uint32_t probe_started = 0;
-  static uint32_t probe_frames = 0;
-  static uint32_t last_delivered = 0;
-  static uint16_t climbed = 0;
-  const uint32_t dropped = csi_health.dropped + ble_health.dropped + wifi_health.dropped;
-  const bool strained = dropped != last_dropped || csi_health.peak > CSI_QUEUE_SIZE * 3 / 4 || load > BUSY_PERCENT ||
-                        ESP.getFreeHeap() < MEMORY_RESERVE || ESP.getMaxAllocHeap() < BLOCK_RESERVE;
-  const uint32_t frames = csi_frames;
-  last_dropped = dropped;
-  const auto restart_probe = [&]() {
+  void restart_probe(uint32_t now) {
     probe_started = now;
-    probe_frames = frames;
+    probe_frames = csi_frames;
     climbed = 0;
-  };
-  if (!connected || gatt.busy) {
-    if (!connected) ease_rate(START_RATE_HZ, RateLimit::NONE);
-    restart_probe();
-    return;
   }
-  if (strained) {
-    ease_rate(rate_hz * 3 / 4, RateLimit::BOARD);
-    hold_until = now + EASE_HOLD_MS;
-    restart_probe();
-    return;
+
+  void ease(uint32_t now, uint16_t rate, RateLimit reason, uint32_t hold) {
+    rate_hz = std::min(wanted_rate_hz, std::max(EASED_RATE_HZ, rate));
+    rate_limit = reason;
+    hold_started = now;
+    hold_ms = hold;
+    restart_probe(now);
   }
-  if (now - probe_started < PROBE_MS) return;
-  const uint32_t delivered = 1000 * (frames - probe_frames) / (now - probe_started);
-  if (climbed && delivered < last_delivered + climbed / 4) {
-    ease_rate(rate_hz - climbed, RateLimit::AIR);
-    hold_until = now + AIR_HOLD_MS;
-    restart_probe();
-    return;
+
+  void change_wanted(uint16_t rate) {
+    wanted_rate_hz = rate;
+    ease(millis(), rate_hz, RateLimit::NONE, 0);
   }
-  last_delivered = delivered;
-  restart_probe();
-  if (static_cast<int32_t>(now - hold_until) < 0 || rate_hz >= wanted_rate_hz) return;
-  climbed = std::min<uint16_t>(RATE_STEP_HZ, wanted_rate_hz - rate_hz);
-  rate_hz = rate_hz + climbed;
-  rate_limit = RateLimit::NONE;
-}
+
+  void run(uint32_t now, uint32_t load) {
+    const uint32_t dropped = csi_health.dropped + ble_health.dropped + wifi_health.dropped;
+    const bool strained = dropped != last_dropped || csi_health.peak > CSI_QUEUE_SIZE * 3 / 4 || load > BUSY_PERCENT ||
+                          ESP.getFreeHeap() < MEMORY_RESERVE || ESP.getMaxAllocHeap() < BLOCK_RESERVE;
+    last_dropped = dropped;
+    if (now - hold_started >= hold_ms) hold_ms = 0;
+    if (!connected) {
+      ease(now, START_RATE_HZ, RateLimit::NONE, 0);
+      return;
+    }
+    if (strained) {
+      ease(now, rate_hz * 3 / 4, RateLimit::BOARD, EASE_HOLD_MS);
+      return;
+    }
+    if (paused || gatt.busy || scanning) {
+      paused = false;
+      rate_hz = rate_hz - climbed;
+      restart_probe(now);
+      return;
+    }
+    if (now - probe_started < PROBE_MS) return;
+    const uint32_t delivered = 1000 * (csi_frames - probe_frames) / (now - probe_started);
+    if (climbed && delivered < last_delivered + climbed / 4) {
+      ease(now, rate_hz - climbed, RateLimit::AIR, AIR_HOLD_MS);
+      return;
+    }
+    last_delivered = delivered;
+    restart_probe(now);
+    if (hold_ms || rate_hz >= wanted_rate_hz) return;
+    climbed = std::min<uint16_t>(RATE_STEP_HZ, wanted_rate_hz - rate_hz);
+    rate_hz = rate_hz + climbed;
+    rate_limit = RateLimit::NONE;
+  }
+};
+
+static Governor governor;
 
 static void ping_task(void*) {
   struct {
@@ -1169,13 +1186,14 @@ static void handle_command(const String& command) {
     password = command.substring(split + 1);
     connect_wifi();
   } else if (command.startsWith("RATE ")) {
-    wanted_rate_hz = constrain(command.substring(5).toInt(), 1, MAX_RATE_HZ);
-    if (rate_hz > wanted_rate_hz) rate_hz = wanted_rate_hz;
+    governor.change_wanted(constrain(command.substring(5).toInt(), 1, MAX_RATE_HZ));
   } else if (command.startsWith("INSPECT BLE ")) {
+    governor.paused = true;
     inspect_bluetooth(command.substring(12, 24), command.substring(25).toInt());
   } else if (command.startsWith("INSPECT WIFI ")) {
     inspect_wifi(command.substring(13, 25), command.endsWith(" router"));
   } else if (command == "SCAN") {
+    governor.paused = true;
     scan_routers();
   } else if (command == "PASSIVE") {
     go_passive();
@@ -1241,7 +1259,7 @@ static void send_health(uint32_t now) {
                 ble_health.peak, BLE_QUEUE_SIZE, ble_health.dropped.load(), wifi_health.peak, WIFI_QUEUE_SIZE,
                 wifi_health.dropped.load(), load[0], load[1], rate_hz,
                 static_cast<int>(rate_limit));
-  govern_rate(now, std::max(load[0], load[1]));
+  governor.run(now, std::max(load[0], load[1]));
   csi_health.peak = ble_health.peak = wifi_health.peak = slowest_loop_ms = 0;
 }
 

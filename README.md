@@ -31,7 +31,7 @@ An ESP32 is a tiny computer, about the size of a stick of gum, that can hear Wi-
 
 - `src/firmware`: the software that runs on the board
 - `src/cli`: the app that runs on your computer
-- `ESP32WiFiMonitor`: a shortcut for opening the board's software in the Arduino app
+- `ESP32WiFiMonitor`: a shortcut for opening the board's software in the Arduino app, which needs ESP32 board package 2.0.17
 
 ## What you need
 
