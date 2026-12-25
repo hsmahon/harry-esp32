@@ -1478,6 +1478,9 @@ impl App {
     }
 
     fn on_finding(&mut self, mac: String, finding: Finding) {
+        if self.replay.is_some() && matches!(finding, Finding::Trying(_)) {
+            self.connecting.get_or_insert((mac.clone(), self.now));
+        }
         if matches!(finding, Finding::Done(_)) {
             self.connecting.take_if(|(target, _)| *target == mac);
         }
@@ -2161,6 +2164,22 @@ mod tests {
         };
         assert_eq!(play(1.0), play(20.0));
         assert_eq!(play(20.0).1, 0);
+    }
+
+    #[test]
+    fn replays_keep_devices_through_a_recorded_inspection() {
+        let (mut app, _sent) = app(None);
+        app.replay = Some(Replay::new([(0.0, "BOOT".into())].into(), 1.0));
+        feed(&mut app, 1.0, "BLE,1,aabbcc112233,-60,127,1,1,004c,");
+        feed(&mut app, 2.0, "TRYING,ddeeff112233,1");
+        for second in 3..92 {
+            app.step(second as f64, Vec::new());
+        }
+        feed(&mut app, 92.0, "DONE,ddeeff112233,no answer");
+        app.step(93.0, Vec::new());
+        assert_eq!(app.devices().len(), 1);
+        app.step(160.0, Vec::new());
+        assert!(app.devices().is_empty());
     }
 
     #[test]
