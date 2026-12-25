@@ -33,7 +33,7 @@ const SERIAL_WINDOW: f64 = 5.0;
 const STUCK_TEMPERATURE: f32 = 53.3;
 pub const TEMPERATURE_CHECKS: usize = 3;
 const CYCLE_PAUSE: f64 = 5.0;
-const DEFAULT_RATE: u16 = 300;
+const DEFAULT_RATE: u16 = 200;
 const MAX_RATE: u16 = 500;
 const TRACKER_STAY: f64 = 600.0;
 pub const DEFAULT_SENSITIVITY: u8 = 5;
@@ -1389,7 +1389,7 @@ mod tests {
     #[test]
     fn board_is_configured_at_start_and_after_reboot() {
         let (mut app, sent) = app(Some(("Home".into(), "secret".into())));
-        let expected = ["RATE 300", "SCAN", "WIFI\tHome\tsecret"];
+        let expected = ["RATE 200", "SCAN", "WIFI\tHome\tsecret"];
         assert_eq!(sent.try_iter().collect::<Vec<_>>(), expected);
         feed(&mut app, 1.0, "BOOT");
         assert_eq!(sent.try_iter().collect::<Vec<_>>(), expected);

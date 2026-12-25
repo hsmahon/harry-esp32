@@ -92,7 +92,7 @@ Press `v` to switch to a second page, and `v` again to go back.
 - **CSI Waterfall:** each row is a quarter of a second and each column is one slice of the Wi-Fi signal. Dark means nothing changed. Movement shows up as bands of color. It only works when the board has joined your Wi-Fi.
 - **Firmware Health:** the board's temperature, memory, processor load, uptime, timing and any data it had to throw away.
 
-The board reads your Wi-Fi up to 300 times a second. It starts slower and speeds up only while that brings in more data, and it slows down if it gets too busy or runs low on memory. Press `-` or `+` to change the limit, up to 500.
+The board asks your router for up to 200 readings a second. Expect fewer to arrive, because Bluetooth shares the radio. It starts slower and speeds up only while that brings in more data, and it slows down if it gets too busy or runs low on memory. Press `-` or `+` to change the limit, up to 500.
 
 The temperature is the chip's own, not the room's. The sensor isn't calibrated, so the number can be far off. Use it to see whether the chip is warming up or cooling down. Some ESP32 chips have no working sensor, and the app says so.
 
