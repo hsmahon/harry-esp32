@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use crate::irk::{read_irks, EnrolledDevice, IrkRegistry};
 use crate::protocol::{
-    parse, Advert, Csi, Finding, Health, Live, Message, ScannedRouter, Sender, WifiFrame,
+    parse, Advert, Csi, Finding, Health, Live, Message, Reading, ScannedRouter, Sender, WifiFrame,
 };
 use crate::services;
 use crate::signal::{self, Estimate, MotionSensor, RangeModel, Rssi, Waterfall};
@@ -519,7 +519,7 @@ impl App {
         }
     }
 
-    fn wifi_device(&mut self, mac: String, rssi: i32, is_router: bool) -> &mut WifiDevice {
+    fn wifi_device(&mut self, mac: String, reading: Reading, is_router: bool) -> &mut WifiDevice {
         let now = self.now;
         let router_offset = self.router_offset;
         let measured = self.measured_distance(&mac);
@@ -543,7 +543,7 @@ impl App {
                 traffic: Traffic::default(),
             });
         device.is_router |= is_router;
-        device.rssi.push(now, rssi);
+        device.rssi.push(now, reading);
         device.locate(router_offset, measured);
         device
     }
@@ -555,7 +555,7 @@ impl App {
         let now = self.now;
         let device = self.wifi_device(
             frame.mac.clone(),
-            frame.rssi,
+            frame.reading,
             frame.sender == Sender::Router,
         );
         device.traffic.add(now, &frame);
@@ -565,7 +565,7 @@ impl App {
     }
 
     fn on_scanned_router(&mut self, scanned: ScannedRouter) {
-        let device = self.wifi_device(scanned.bssid, scanned.rssi, true);
+        let device = self.wifi_device(scanned.bssid, scanned.rssi.into(), true);
         if !scanned.ssid.is_empty() || device.ssid.is_none() {
             device.ssid = Some(scanned.ssid);
         }
@@ -688,7 +688,7 @@ impl App {
                     nearest: 0.0,
                     farthest: 0.0,
                 },
-                level: advert.rssi as f32,
+                level: advert.reading.rssi as f32,
                 is_calibrated: false,
                 tx_power: None,
                 address_type: advert.address_type,
@@ -708,7 +708,7 @@ impl App {
         if !advert.vendor_id.is_empty() {
             device.vendor_id = advert.vendor_id;
         }
-        device.rssi.push(now, advert.rssi);
+        device.rssi.push(now, advert.reading);
         device.jump = (device.rssi.level - device.level).abs();
         device.level += 0.55 * (device.rssi.level - device.level);
         device.tx_power = advert.tx_power;

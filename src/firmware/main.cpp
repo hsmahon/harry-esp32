@@ -26,6 +26,7 @@ constexpr size_t BLE_QUEUE_SIZE = 64;
 constexpr size_t WIFI_QUEUE_SIZE = 64;
 constexpr uint32_t BLE_REPEAT_MS = 250;
 constexpr uint32_t WIFI_REPEAT_MS = 250;
+constexpr uint32_t STALE_SIGNAL_MS = 1000;
 constexpr uint32_t INSPECT_TIMEOUT_MS = 100000;
 constexpr uint32_t RETRY_DELAY_MS = 500;
 constexpr uint8_t CONNECT_ATTEMPTS = 3;
@@ -62,10 +63,16 @@ struct CsiFrame {
   uint8_t iq[CSI_LEN];
 };
 
+struct Signal {
+  int8_t average;
+  uint16_t readings;
+  float spread;
+};
+
 struct BleAdvert {
   uint32_t ms;
   uint8_t mac[6];
-  int8_t rssi;
+  Signal signal;
   int8_t tx_power;
   uint8_t addr_type;
   bool accepts_connections;
@@ -77,7 +84,7 @@ struct WifiFrame {
   uint32_t ms;
   uint8_t mac[6];
   uint8_t network[6];
-  int8_t rssi;
+  Signal signal;
   uint8_t channel;
   char kind;
   uint8_t standard;
@@ -94,6 +101,33 @@ struct Activity {
   uint32_t frames = 0;
   uint32_t sent = 0;
   uint32_t received = 0;
+  uint32_t heard_at = 0;
+  int32_t rssi_sum = 0;
+  uint32_t rssi_squares = 0;
+  uint16_t readings = 0;
+
+  void hear(int8_t rssi, uint32_t now) {
+    if (now - heard_at > STALE_SIGNAL_MS || readings == UINT16_MAX) clear_signal();
+    heard_at = now;
+    rssi_sum += rssi;
+    rssi_squares += rssi * rssi;
+    readings++;
+  }
+
+  Signal take_signal() {
+    const float average = static_cast<float>(rssi_sum) / readings;
+    const float variance = static_cast<float>(rssi_squares) / readings - average * average;
+    const Signal signal = {static_cast<int8_t>(lroundf(average)), readings, sqrtf(std::max(variance, 0.0f))};
+    clear_signal();
+    return signal;
+  }
+
+ private:
+  void clear_signal() {
+    rssi_sum = 0;
+    rssi_squares = 0;
+    readings = 0;
+  }
 };
 
 class RepeatFilter {
@@ -243,6 +277,7 @@ static void on_packet(void* buffer, wifi_promiscuous_pkt_type_t type) {
   Activity& activity = wifi_filter.track(mac, frame.ms);
   activity.frames++;
   activity.sent += packet->rx_ctrl.sig_len;
+  activity.hear(rssi, frame.ms);
   if (!wifi_filter.allow(activity, frame.ms)) return;
   frame.frames = activity.frames;
   frame.sent = activity.sent;
@@ -252,7 +287,7 @@ static void on_packet(void* buffer, wifi_promiscuous_pkt_type_t type) {
   frame.sleepy = header[1] & 0x10;
   memcpy(frame.mac, mac, sizeof(frame.mac));
   memcpy(frame.network, network, sizeof(frame.network));
-  frame.rssi = rssi;
+  frame.signal = activity.take_signal();
   frame.channel = packet->rx_ctrl.channel;
   enqueue(wifi_queue, &frame, wifi_health);
 }
@@ -286,9 +321,11 @@ static void on_csi(void*, wifi_csi_info_t* info) {
 static void on_advert(esp_ble_gap_cb_param_t::ble_scan_result_evt_param& result) {
   BleAdvert advert = {};
   advert.ms = millis();
-  if (!ble_filter.allow(ble_filter.track(result.bda, advert.ms), advert.ms)) return;
+  Activity& activity = ble_filter.track(result.bda, advert.ms);
+  activity.hear(result.rssi, advert.ms);
+  if (!ble_filter.allow(activity, advert.ms)) return;
   memcpy(advert.mac, result.bda, sizeof(advert.mac));
-  advert.rssi = result.rssi;
+  advert.signal = activity.take_signal();
   advert.addr_type = result.ble_addr_type;
   advert.accepts_connections =
       result.ble_evt_type == ESP_BLE_EVT_CONN_ADV || result.ble_evt_type == ESP_BLE_EVT_CONN_DIR_ADV;
@@ -1125,9 +1162,9 @@ static void send_queued() {
   BleAdvert ble;
   while (xQueueReceive(ble_queue, &ble, 0)) {
     to_hex(ble.mac, sizeof(ble.mac), mac);
-    Serial.printf("BLE,%u,%s,%d,%d,%u,%d,%s,%s\n", ble.ms, mac, ble.rssi, ble.tx_power, ble.addr_type,
+    Serial.printf("BLE,%u,%s,%d,%d,%u,%d,%s,%s,%u,%.1f\n", ble.ms, mac, ble.signal.average, ble.tx_power, ble.addr_type,
                   ble.accepts_connections, ble.vendor,
-                  ble.name);
+                  ble.name, ble.signal.readings, ble.signal.spread);
   }
   note_depth(wifi_queue, wifi_health);
   WifiFrame wifi;
@@ -1135,8 +1172,8 @@ static void send_queued() {
     char network[13];
     to_hex(wifi.mac, sizeof(wifi.mac), mac);
     to_hex(wifi.network, sizeof(wifi.network), network);
-    Serial.printf("WDEV,%u,%s,%d,%u,%c,%s,%u,%u,%u,%u,%d\n", wifi.ms, mac, wifi.rssi, wifi.channel, wifi.kind, network,
-                  wifi.frames, wifi.sent, wifi.received, wifi.standard, wifi.sleepy);
+    Serial.printf("WDEV,%u,%s,%d,%u,%c,%s,%u,%u,%u,%u,%d,%u,%.1f\n", wifi.ms, mac, wifi.signal.average, wifi.channel, wifi.kind, network,
+                  wifi.frames, wifi.sent, wifi.received, wifi.standard, wifi.sleepy, wifi.signal.readings, wifi.signal.spread);
   }
 }
 

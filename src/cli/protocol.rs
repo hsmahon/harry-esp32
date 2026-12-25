@@ -50,10 +50,27 @@ pub struct Health {
     pub wifi: Queue,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reading {
+    pub rssi: i32,
+    pub count: u32,
+    pub spread: f32,
+}
+
+impl From<i32> for Reading {
+    fn from(rssi: i32) -> Self {
+        Self {
+            rssi,
+            count: 1,
+            spread: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Advert {
     pub mac: String,
-    pub rssi: i32,
+    pub reading: Reading,
     pub tx_power: Option<i32>,
     pub address_type: u8,
     pub accepts_connections: bool,
@@ -64,7 +81,7 @@ pub struct Advert {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WifiFrame {
     pub mac: String,
-    pub rssi: i32,
+    pub reading: Reading,
     pub channel: u8,
     pub sender: Sender,
     pub network: String,
@@ -155,32 +172,40 @@ pub fn parse(line: &str) -> Option<Message> {
             .filter(|health| health.free_memory <= health.total_memory && fields.next().is_none())
             .map(Message::Health),
         "CSI" => parse_csi(&mut fields),
-        "BLE" => Some(Message::Advert(Advert {
-            mac: mac(fields.next()?)?,
-            rssi: next(&mut fields)?,
-            tx_power: Some(next(&mut fields)?).filter(|&power| power != 127),
-            address_type: next(&mut fields)?,
-            accepts_connections: fields.next()? == "1",
-            vendor_id: fields.next()?.into(),
-            name: fields.next()?.trim().into(),
-        })),
-        "WDEV" => Some(Message::WifiFrame(WifiFrame {
-            mac: mac(fields.next()?)?,
-            rssi: next(&mut fields)?,
-            channel: next(&mut fields)?,
-            sender: match fields.next()? {
-                "B" | "P" => Sender::Router,
-                "D" => Sender::Relay,
-                "C" => Sender::Client,
-                _ => return None,
-            },
-            network: mac(fields.next()?)?,
-            frames: next(&mut fields)?,
-            sent: next(&mut fields)?,
-            received: next(&mut fields)?,
-            standard: next(&mut fields)?,
-            sleepy: fields.next()? == "1",
-        })),
+        "BLE" => {
+            let mut advert = Advert {
+                mac: mac(fields.next()?)?,
+                reading: next::<i32>(&mut fields)?.into(),
+                tx_power: Some(next(&mut fields)?).filter(|&power| power != 127),
+                address_type: next(&mut fields)?,
+                accepts_connections: fields.next()? == "1",
+                vendor_id: fields.next()?.into(),
+                name: fields.next()?.trim().into(),
+            };
+            advert.reading = summary(advert.reading, &mut fields)?;
+            Some(Message::Advert(advert))
+        }
+        "WDEV" => {
+            let mut frame = WifiFrame {
+                mac: mac(fields.next()?)?,
+                reading: next::<i32>(&mut fields)?.into(),
+                channel: next(&mut fields)?,
+                sender: match fields.next()? {
+                    "B" | "P" => Sender::Router,
+                    "D" => Sender::Relay,
+                    "C" => Sender::Client,
+                    _ => return None,
+                },
+                network: mac(fields.next()?)?,
+                frames: next(&mut fields)?,
+                sent: next(&mut fields)?,
+                received: next(&mut fields)?,
+                standard: next(&mut fields)?,
+                sleepy: fields.next()? == "1",
+            };
+            frame.reading = summary(frame.reading, &mut fields)?;
+            Some(Message::WifiFrame(frame))
+        }
         "AP" => Some(Message::Router(ScannedRouter {
             bssid: mac(fields.next()?)?,
             channel: next(&mut fields)?,
@@ -229,6 +254,18 @@ fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
 
 fn next<T: FromStr>(fields: &mut Split<char>) -> Option<T> {
     fields.next()?.parse().ok()
+}
+
+fn summary(reading: Reading, fields: &mut Split<char>) -> Option<Reading> {
+    let Some(count) = fields.next() else {
+        return Some(reading);
+    };
+    let (count, spread) = (count.parse().ok()?, next::<f32>(fields)?);
+    (count > 0 && (0.0..=128.0).contains(&spread) && fields.next().is_none()).then_some(Reading {
+        count,
+        spread,
+        ..reading
+    })
 }
 
 fn mac(text: &str) -> Option<String> {
@@ -341,6 +378,29 @@ mod tests {
             &format!("CSI,42,11,-72,-95,0,{}", "zz".repeat(128)),
         ] {
             assert_eq!(parse(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn parses_signal_summaries_from_new_and_old_boards() {
+        let reading = |line: &str| match parse(line) {
+            Some(Message::Advert(advert)) => Some(advert.reading),
+            Some(Message::WifiFrame(frame)) => Some(frame.reading),
+            _ => None,
+        };
+        let summary = Reading {
+            rssi: -60,
+            count: 4,
+            spread: 2.5,
+        };
+        let ble = "BLE,9,aabbcc112233,-60,127,1,1,004c,Phone";
+        let wifi = "WDEV,1,20c047aabbcc,-60,11,B,20c047aabbcc,3,900,0,0,0";
+        for line in [ble, wifi] {
+            assert_eq!(reading(line), Some((-60).into()));
+            assert_eq!(reading(&format!("{line},4,2.5")), Some(summary));
+            for damage in [",4", ",0,2.5", ",4,NaN", ",4,-1", ",4,2.5,7", ",x,2.5"] {
+                assert_eq!(reading(&format!("{line}{damage}")), None, "{damage}");
+            }
         }
     }
 
