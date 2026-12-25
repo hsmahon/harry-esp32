@@ -3,6 +3,7 @@ mod broadcast;
 mod frame;
 mod irk;
 mod protocol;
+mod recording;
 mod services;
 mod signal;
 mod source;
@@ -17,7 +18,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use app::{App, DEFAULT_SENSITIVITY, METERS_PER_FOOT};
+use app::{App, Replay, DEFAULT_SENSITIVITY, METERS_PER_FOOT};
 use view::SortKey;
 
 #[derive(Parser)]
@@ -48,6 +49,23 @@ struct Args {
     sensitivity: u8,
     #[arg(long, help = "Use simulated data instead of an ESP32")]
     mock: bool,
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["mock", "ssid"], help = "Play back a recording made with the r key")]
+    replay: Option<PathBuf>,
+    #[arg(long, requires = "replay", default_value_t = 1.0, value_parser = speed, help = "Playback speed from 0.1 to 20")]
+    speed: f64,
+    #[arg(
+        long,
+        requires = "replay",
+        help = "Print how well motion detection matched each label, then exit"
+    )]
+    report: bool,
+}
+
+fn speed(text: &str) -> Result<f64, String> {
+    text.parse()
+        .ok()
+        .filter(|speed| (0.1..=20.0).contains(speed))
+        .ok_or_else(|| "use a number from 0.1 to 20".into())
 }
 
 fn feet(text: &str) -> Result<f32, String> {
@@ -83,7 +101,16 @@ fn main() -> io::Result<()> {
         }
         None => None,
     };
-    let source = if args.mock {
+    let mut recording = args.replay.as_deref().map(recording::load).transpose()?;
+    let replay = recording.as_ref().map(|packets| Replay {
+        speed: args.speed,
+        length: recording::length(packets),
+    });
+    let source = if let Some(packets) = recording.take_if(|_| !args.report) {
+        source::recorded("the recording", packets, args.speed)
+    } else if recording.is_some() {
+        source::recorded("the recording", Vec::new(), 1.0)
+    } else if args.mock {
         source::mock()
     } else {
         source::serial(&args.port)?
@@ -97,6 +124,12 @@ fn main() -> io::Result<()> {
         });
     }
     app.sensitivity = args.sensitivity;
+    app.replay = replay;
+    if let Some(packets) = recording {
+        let rows = recording::measure(&mut app, packets);
+        print!("{}", recording::report(&rows));
+        return Ok(());
+    }
 
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &mut app);
@@ -170,6 +203,8 @@ fn on_key(app: &mut App, key: KeyCode) {
         KeyCode::Char('s') => app.scan(),
         KeyCode::Char('t') => app.dismiss_trackers(),
         KeyCode::Char('b') => app.toggle_focus(),
+        KeyCode::Char('r') => app.toggle_recording(),
+        KeyCode::Char('l') => app.next_label(),
         KeyCode::Char(']') => app.change_sensitivity(1),
         KeyCode::Char('[') => app.change_sensitivity(-1),
         KeyCode::Char('+' | '=') => app.change_rate(20),

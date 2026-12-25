@@ -64,7 +64,8 @@ fn draw_signals(frame: &mut Frame, app: &App) {
     draw_banner(frame, banner, app);
     draw_waterfall(frame, waterfall, app);
     draw_health(frame, health, app);
-    let keys = "v dashboard · b Wi-Fi focus · s scan · [ ] sensitivity · +/- rate · q quit";
+    let keys =
+        "v dashboard · b Wi-Fi focus · r record · s scan · [ ] sensitivity · +/- rate · q quit";
     let lines = vec![
         notice(app, vec![app.notice.as_str().cyan()]),
         keys.dim().into(),
@@ -1595,20 +1596,45 @@ fn draw_inspection(frame: &mut Frame, app: &App, inspection: &Inspection) {
     );
 }
 
+fn clock(seconds: f64) -> String {
+    format!("{}:{:02}", seconds as u64 / 60, seconds as u64 % 60)
+}
+
+fn tags(app: &App) -> Vec<Span<'static>> {
+    let mut tags = Vec::new();
+    let label = app.label.as_deref().unwrap_or("no label");
+    if let Some(recorder) = &app.recorder {
+        let time = clock(app.now - recorder.started);
+        let size = data_size(recorder.bytes as f64);
+        let text = format!(" REC {time} · {label} · {size} · l label · r stop ");
+        tags.push(text.white().on_red().bold());
+    }
+    if let Some(replay) = &app.replay {
+        let time = clock(app.now.min(replay.length));
+        let state = if app.now > replay.length {
+            "finished"
+        } else {
+            label
+        };
+        let text = format!(" REPLAY {time} of {} · {state} ", clock(replay.length));
+        tags.push(text.black().on_cyan().bold());
+    }
+    if app.bluetooth_paused {
+        let text = " WI-FI FOCUS · Bluetooth paused · b resume ";
+        tags.push(text.black().on_yellow().bold());
+    }
+    tags
+}
+
 fn notice<'a>(app: &'a App, usual: Vec<Span<'a>>) -> Line<'a> {
+    let tags = tags(app);
     let alerts = app.tracker_alerts();
     let Some(nearest) = alerts.first() else {
-        if app.bluetooth_paused {
-            return Line::from(vec![
-                " WI-FI FOCUS · Bluetooth paused · b resume "
-                    .black()
-                    .on_yellow()
-                    .bold(),
-                "  ".into(),
-                app.notice.as_str().cyan(),
-            ]);
+        if tags.is_empty() {
+            return usual.into();
         }
-        return usual.into();
+        let notice = ["  ".into(), app.notice.as_str().cyan()];
+        return tags.into_iter().chain(notice).collect();
     };
     let owner = match nearest.tracker.map(|tracker| tracker.owner) {
         Some(Owner::Away) => "owner not around",
@@ -1619,7 +1645,7 @@ fn notice<'a>(app: &'a App, usual: Vec<Span<'a>>) -> Line<'a> {
         count => format!(" (+{count} more)"),
     };
     let minutes = (app.now - nearest.alone_since.unwrap_or(app.now)) / 60.0;
-    Line::from(
+    let alert = Line::from(
         format!(
             " TRACKER NEARBY: {} about {} away for {minutes:.0} min, {owner}{more} · t dismiss ",
             nearest.kind(),
@@ -1628,7 +1654,8 @@ fn notice<'a>(app: &'a App, usual: Vec<Span<'a>>) -> Line<'a> {
         .white()
         .on_red()
         .bold(),
-    )
+    );
+    tags.into_iter().chain(alert).collect()
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App, show_radar: bool, show_side: bool) {
@@ -1643,7 +1670,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App, show_radar: bool, show_
         notice(
             app,
             vec![
-                "v signals · b Wi-Fi focus · ".dim(),
+                "v signals · b Wi-Fi focus · r record · ".dim(),
                 app.notice.as_str().cyan(),
                 hint.dim(),
             ],

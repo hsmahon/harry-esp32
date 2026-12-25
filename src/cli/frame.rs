@@ -5,6 +5,7 @@ const LONGEST_LINE: usize = 4096;
 pub enum Packet {
     Text(String),
     Frame(Vec<u8>),
+    Label(String),
 }
 
 impl Packet {
@@ -12,6 +13,7 @@ impl Packet {
         match self {
             Packet::Text(line) => line.len() + 1,
             Packet::Frame(body) => body.len() + 5,
+            Packet::Label(_) => 0,
         }
     }
 }
