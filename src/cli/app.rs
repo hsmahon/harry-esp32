@@ -118,12 +118,15 @@ impl Device {
         self.estimate = model.estimate(self.rssi.unobstructed(), self.rssi.steady.error());
     }
 
-    fn watch_tracker(&mut self, now: f64) {
+    fn watch_tracker(&mut self, now: f64, bluetooth_resumed: f64) {
+        if now - self.alone_heard.max(bluetooth_resumed) > TRACKER_GRACE {
+            self.alone_since = None;
+        }
         let is_alone = self.tracker.is_some_and(|t| t.owner != Owner::Near);
         if is_alone && self.zone() != Zone::Far {
             self.alone_since.get_or_insert(now);
             self.alone_heard = now;
-        } else if !is_alone || now - self.alone_heard > TRACKER_GRACE {
+        } else if !is_alone {
             self.alone_since = None;
         }
     }
@@ -463,6 +466,7 @@ impl App {
             .saturating_add_signed(delta)
             .clamp(10, MAX_RATE);
         self.send(format!("RATE {}", self.rate_hz));
+        self.notice = format!("CSI limit: {} a second", self.rate_hz);
     }
 
     pub fn ssid(&self) -> Option<&str> {
@@ -765,7 +769,7 @@ impl App {
         device.tx_power = broadcast.tx_power.or(device.tx_power);
         device.accepts_connections |= advert.accepts_connections;
         device.locate(&self.calibrated);
-        device.watch_tracker(now);
+        device.watch_tracker(now, self.bluetooth_resumed);
     }
 
     fn refresh(&mut self) {
@@ -1813,6 +1817,27 @@ mod tests {
         hear(&mut app, 1230.0, 2, -60, &near);
         assert!(app.tracker_alerts().is_empty());
         assert_eq!(app.devices["d20000000002"].alone_since, None);
+    }
+
+    #[test]
+    fn a_long_silence_restarts_the_tracker_timer() {
+        let (mut app, _sent) = app(None);
+        let payload = [5, 0x09, b'T', b'i', b'l', b'e', 4, 0x16, 0xed, 0xfe, 2];
+        let head = [2, 0xd2, 0, 0, 0, 0, 1, -60i8 as u8, 1, 0, 0, 1, 2];
+        let packet = Packet::Frame([&head[..], &payload].concat());
+        let hear = |app: &mut App, now: f64| {
+            app.now = now;
+            app.refresh();
+            app.handle(read(&packet).unwrap());
+        };
+        for now in [10.0, 40.0, 290.0, 540.0, 790.0] {
+            hear(&mut app, now);
+            assert!(app.tracker_alerts().is_empty());
+        }
+        assert_eq!(app.devices["d20000000001"].alone_since, Some(790.0));
+        app.bluetooth_resumed = 880.0;
+        hear(&mut app, 890.0);
+        assert_eq!(app.devices["d20000000001"].alone_since, Some(790.0));
     }
 
     #[test]

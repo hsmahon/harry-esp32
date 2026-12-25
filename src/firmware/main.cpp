@@ -1112,7 +1112,7 @@ struct Governor {
 
   void change_wanted(uint16_t rate) {
     wanted_rate_hz = rate;
-    ease(millis(), rate_hz, RateLimit::NONE, 0);
+    ease(millis(), rate_hz - climbed, RateLimit::NONE, 0);
   }
 
   void run(uint32_t now, uint32_t load) {
@@ -1122,6 +1122,7 @@ struct Governor {
     last_dropped = dropped;
     if (now - hold_started >= hold_ms) hold_ms = 0;
     if (!connected) {
+      paused = true;
       ease(now, START_RATE_HZ, RateLimit::NONE, 0);
       return;
     }
@@ -1129,8 +1130,9 @@ struct Governor {
       ease(now, rate_hz * 3 / 4, RateLimit::BOARD, EASE_HOLD_MS);
       return;
     }
-    if (paused || gatt.busy || scanning) {
-      paused = false;
+    const bool is_busy = gatt.busy || scanning;
+    if (paused || is_busy) {
+      paused = is_busy;
       rate_hz = rate_hz - climbed;
       restart_probe(now);
       return;
