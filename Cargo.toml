@@ -9,6 +9,7 @@ name = "espresense"
 path = "src/cli/main.rs"
 
 [dependencies]
+aes = "0.8"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
 rand = "0.8"

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://app.devin.ai/wiki/hsmahon/harry-esp32"><b>Read the Devin Wiki</b></a> for a guided tour of how it works
+  <a href="https://deepwiki.com/hsmahon/harry-esp32"><img src="assets/deepwiki-badge.svg" alt="Ask DeepWiki" height="28" /></a>
 </p>
 
 <p align="center">
@@ -95,6 +95,37 @@ Press `v` to switch to a second page, and `v` again to go back.
 The temperature is the chip's own, not the room's. The sensor isn't calibrated, so the number can be far off. Use it to see whether the chip is warming up or cooling down. Some ESP32 chips have no working sensor, and the app says so.
 
 If you set up your board before this page existed, run `pio run -t upload` again to get the health readings.
+
+## Enroll your own Bluetooth LE devices
+
+If a device uses resolvable private addresses (RPAs), you can enroll its
+16-byte Identity Resolving Key (IRK) to keep one entry as its address rotates.
+On a Bluetooth LE host you control, bond with your device and use your
+Bluetooth stack's supported pairing tools to export the **peer IRK**. For
+example, on a trusted Linux pairing host using BlueZ, a bonding tool can
+export the remote IRK reported in the management interface's
+**New Identity Resolving Key** event. The peer must distribute an IRK during
+bonding. macOS, iOS, and Android don't generally expose the peer IRK in
+Bluetooth settings; if your setup doesn't provide an authorized export,
+leave that device unenrolled.
+
+Create `data/irks.csv` (or `irks.csv` in your `--data-dir`) with the header
+`name,irk` and one row per device:
+
+```csv
+name,irk
+My sensor,0123456789abcdef0123456789abcdef
+```
+
+Replace the example with the 32 hex digits of your peer IRK. Spaces, colons
+and hyphens between digits are optional. Use a unique name and key for each
+device. IRKs are sensitive: keep this file private and never share or commit
+it. Restart espresense after adding or removing entries.
+
+espresense resolves RPAs locally, without sending keys to the ESP32. It
+doesn't link addresses for unenrolled devices; normal Bluetooth and Wi-Fi
+detection still works. To try a simulated rotation, run `espresense --mock`
+and inspect **Mock enrolled phone** in the Bluetooth list.
 
 ## How accurate are the distances?
 

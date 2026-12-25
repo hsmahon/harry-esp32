@@ -4,7 +4,10 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
+use crate::irk::generate_rpa;
+
 pub const BAUD: u32 = 921_600;
+pub const MOCK_IRK: [u8; 16] = [0x42; 16];
 
 pub struct Source {
     pub name: String,
@@ -168,6 +171,9 @@ pub fn mock() -> Source {
                 );
                 advert("ddeeff112233", -74, 1, "0,0,0075,Television");
                 advert("112233445566", -86, 1, "1,1,,");
+                let [_, high, middle, low] = (ms / 6_000 + 1).to_be_bytes();
+                let mac = generate_rpa(&MOCK_IRK, [high, middle, low]);
+                advert(&mac, -68, 2, "1,1,004c,");
             }
             if step % 25 == 0 {
                 lines.push(format!(
