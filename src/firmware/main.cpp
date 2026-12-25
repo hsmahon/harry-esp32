@@ -1113,8 +1113,6 @@ static void note_depth(QueueHandle_t queue, QueueHealth& health) {
 
 static void send_queued() {
   note_depth(csi_queue, csi_health);
-  note_depth(ble_queue, ble_health);
-  note_depth(wifi_queue, wifi_health);
   char mac[13];
   CsiFrame csi;
   while (xQueueReceive(csi_queue, &csi, 0)) {
@@ -1123,6 +1121,7 @@ static void send_queued() {
     Serial.printf("CSI,%u,%u,%d,%d,%d,%s\n", csi.ms, csi.channel, csi.rssi, csi.noise_floor, csi.first_word_invalid,
                   iq);
   }
+  note_depth(ble_queue, ble_health);
   BleAdvert ble;
   while (xQueueReceive(ble_queue, &ble, 0)) {
     to_hex(ble.mac, sizeof(ble.mac), mac);
@@ -1130,6 +1129,7 @@ static void send_queued() {
                   ble.accepts_connections, ble.vendor,
                   ble.name);
   }
+  note_depth(wifi_queue, wifi_health);
   WifiFrame wifi;
   while (xQueueReceive(wifi_queue, &wifi, 0)) {
     char network[13];

@@ -97,6 +97,7 @@ pub struct Estimate {
 const PATH_LOSS_ERROR: f32 = 0.4;
 const TYPICAL_METERS: f32 = 4.0;
 const TYPICAL_SPREAD: f32 = 1.5;
+const MEASURED_SPREAD: f32 = 0.05;
 const NEAREST_METERS: f32 = 0.1;
 const FARTHEST_METERS: f32 = 100.0;
 const DISTANCE_STEPS: usize = 160;
@@ -105,10 +106,15 @@ pub struct RangeModel {
     pub level_at_1m: f32,
     pub reference_error: f32,
     pub path_loss: f32,
+    pub measured_distance: Option<f32>,
 }
 
 impl RangeModel {
     pub fn estimate(&self, level: f32, level_error: f32) -> Estimate {
+        let (usual_meters, spread) = match self.measured_distance {
+            Some(meters) => (meters, MEASURED_SPREAD),
+            None => (TYPICAL_METERS, TYPICAL_SPREAD),
+        };
         let step = (FARTHEST_METERS / NEAREST_METERS).ln() / (DISTANCE_STEPS - 1) as f32;
         let log_meters = |i: f32| NEAREST_METERS.ln() + i * step;
         let scores: Vec<f32> = (0..DISTANCE_STEPS)
@@ -121,7 +127,7 @@ impl RangeModel {
                     + level_error.powi(2)
                     + shadowing.powi(2)
                     + (10.0 * decades * PATH_LOSS_ERROR).powi(2);
-                let prior = (log_distance - TYPICAL_METERS.ln()) / TYPICAL_SPREAD;
+                let prior = (log_distance - usual_meters.ln()) / spread;
                 -0.5 * ((level - expected).powi(2) / variance + variance.ln() + prior.powi(2))
             })
             .collect();
@@ -283,6 +289,13 @@ impl Waterfall {
         self.count += 1.0;
     }
 
+    pub fn clear(&mut self) {
+        *self = Self {
+            step: self.step,
+            ..Self::default()
+        };
+    }
+
     pub fn has_data(&self) -> bool {
         self.rows.iter().any(Option::is_some)
     }
@@ -300,10 +313,10 @@ impl Waterfall {
         });
         let change = |row: &Shape| {
             std::array::from_fn(|k| {
-                if usual[k] > 0.0 {
+                if usual[k] > 0.0 && row[k] > 0.0 {
                     row[k] / usual[k] - 1.0
                 } else {
-                    0.0
+                    f32::NAN
                 }
             })
         };
@@ -441,6 +454,7 @@ mod tests {
         let frame = |gain: f32, bump: f32| {
             let mut amplitudes = [20.0 * gain; SUBCARRIERS];
             amplitudes[10] *= bump;
+            amplitudes[1] = 0.0;
             Csi {
                 ms: 0,
                 channel: 11,
@@ -462,7 +476,11 @@ mod tests {
         let rows = waterfall.changes(3);
         assert!(rows[0].unwrap()[10] > 0.4);
         assert!(rows[1].is_none());
-        assert!(rows[2].unwrap().iter().all(|change| change.abs() < 0.001));
+        let steady = rows[2].unwrap();
+        assert!(steady[1].is_nan());
+        assert!(steady[2..].iter().all(|change| change.abs() < 0.001));
+        waterfall.clear();
+        assert!(!waterfall.has_data());
     }
 
     #[test]
@@ -507,6 +525,7 @@ mod tests {
             level_at_1m: -59.0,
             reference_error,
             path_loss: 2.6,
+            measured_distance: None,
         };
         let spread = |e: &Estimate| e.farthest / e.nearest;
         let steady = model(5.0).estimate(-75.0, 1.0);
@@ -535,6 +554,7 @@ mod tests {
             level_at_1m: -59.0,
             reference_error: 5.0,
             path_loss: 2.6,
+            measured_distance: None,
         };
         let (mut inside, mut trials) = (0, 0);
         while trials < 4000 {

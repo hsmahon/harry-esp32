@@ -151,7 +151,9 @@ pub fn parse(line: &str) -> Option<Message> {
             data: next(&mut fields)?,
             control: next(&mut fields)?,
         })),
-        "HEALTH" => parse_health(&mut fields).map(Message::Health),
+        "HEALTH" => parse_health(&mut fields)
+            .filter(|health| health.free_memory <= health.total_memory && fields.next().is_none())
+            .map(Message::Health),
         "CSI" => parse_csi(&mut fields),
         "BLE" => Some(Message::Advert(Advert {
             mac: mac(fields.next()?)?,
@@ -332,6 +334,8 @@ mod tests {
             "noise",
             "LIVE,1,2",
             "HEALTH,1000,48.9,power on,240,1,2",
+            "HEALTH,5000,48.9,power on,240,90000,80000,60000,30000,12,5000,10010,850,3,32,1,2,64,0,4,64,7",
+            "HEALTH,5000,48.9,power on,240,90000,80000,60000,300000,12,5000,10010,850,3,32,1,2,64,0,4,64,7,9",
             "CSI,42,11,-72,-95,0,fd04",
             "BLE,1,zz,-60,127,0,1,,",
             &format!("CSI,42,11,-72,-95,0,{}", "zz".repeat(128)),

@@ -22,11 +22,11 @@ const ROOMY_WIDTH_BESIDE_SIDE: u16 = 89;
 
 const WATERFALL_LABEL: u16 = 6;
 const HEALTH_WIDTH: u16 = 54;
+const HEALTH_HEIGHT: u16 = 19;
 const HEALTH_TIMEOUT: f64 = 3.0;
 const WEAKER: [u8; 6] = [233, 17, 18, 20, 27, 45];
 const STRONGER: [u8; 6] = [233, 52, 88, 160, 208, 226];
 const CHANGE_PER_COLOR: f32 = 0.06;
-const STUCK_TEMPERATURE: f32 = 53.3;
 const LOW_MEMORY: u32 = 20_000;
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -50,7 +50,12 @@ fn draw_signals(frame: &mut Frame, app: &App) {
             .spacing(1)
             .areas(body)
     } else {
-        Layout::vertical([Constraint::Fill(1); 2]).areas(body)
+        let height = if body.height >= HEALTH_HEIGHT + 8 {
+            HEALTH_HEIGHT
+        } else {
+            body.height / 2
+        };
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(body)
     };
     draw_banner(frame, banner, app);
     draw_waterfall(frame, waterfall, app);
@@ -61,7 +66,7 @@ fn draw_signals(frame: &mut Frame, app: &App) {
 }
 
 fn change_color(subcarrier: usize, change: Option<f32>) -> Color {
-    let Some(change) = change.filter(|_| !is_guard(subcarrier)) else {
+    let Some(change) = change.filter(|change| !is_guard(subcarrier) && !change.is_nan()) else {
         return Color::Reset;
     };
     let colors = if change < 0.0 { WEAKER } else { STRONGER };
@@ -140,12 +145,6 @@ fn warn_if(text: String, is_bad: bool) -> Line<'static> {
     }
 }
 
-fn has_working_sensor(app: &App) -> bool {
-    app.health
-        .iter()
-        .any(|(_, h)| (h.temperature - STUCK_TEMPERATURE).abs() >= 0.05)
-}
-
 fn draw_health_summary(frame: &mut Frame, area: Rect, app: &App) {
     let title = "ESP32 Health · v for more";
     let (Some((_, first)), Some((time, health))) = (app.health.front(), app.health.back()) else {
@@ -159,7 +158,7 @@ fn draw_health_summary(frame: &mut Frame, area: Rect, app: &App) {
     let is_late = app.now - time > HEALTH_TIMEOUT;
     let lost = |h: &Health| h.csi.dropped + h.bluetooth.dropped + h.wifi.dropped;
     let recently_lost = lost(health).saturating_sub(lost(first));
-    let temperature = if has_working_sensor(app) {
+    let temperature = if app.has_temperature {
         let celsius = health.temperature;
         format!("~{celsius:.0}°C · {:.0}°F", celsius * 1.8 + 32.0).into()
     } else {
@@ -206,7 +205,7 @@ fn draw_health(frame: &mut Frame, area: Rect, app: &App) {
     };
     let age = app.now - time;
     let temperatures: Vec<f32> = app.health.iter().map(|(_, h)| h.temperature).collect();
-    let is_stuck = !has_working_sensor(app);
+    let is_stuck = !app.has_temperature;
     let celsius = health.temperature;
     let temperature = if is_stuck {
         "no working sensor".dim().into()
@@ -220,7 +219,11 @@ fn draw_health(frame: &mut Frame, area: Rect, app: &App) {
     let trend = if is_stuck {
         String::new()
     } else {
-        sparkline(&temperatures, 20)
+        let averages: Vec<f32> = temperatures
+            .chunks(temperatures.len().div_ceil(20))
+            .map(mean)
+            .collect();
+        sparkline(&averages, 20)
     };
     let kilobytes = |bytes: u32| format!("{} KB", bytes / 1024);
     let queue = |now: &Queue, before: &Queue| {
@@ -243,12 +246,16 @@ fn draw_health(frame: &mut Frame, area: Rect, app: &App) {
     };
     let serial = app.serial_bytes_per_second();
     let serial_percent = serial / (BAUD as f64 / 10.0) * 100.0;
-    let used = 100 - 100 * health.free_memory as u64 / health.total_memory.max(1) as u64;
+    let used =
+        100u64.saturating_sub(100 * health.free_memory as u64 / health.total_memory.max(1) as u64);
     let pairs = vec![
         (
             "Last report",
             warn_if(format!("{age:.0}s ago"), age > HEALTH_TIMEOUT),
         ),
+        ("CSI queue", queue(&health.csi, &first.csi)),
+        ("BLE queue", queue(&health.bluetooth, &first.bluetooth)),
+        ("Wi-Fi queue", queue(&health.wifi, &first.wifi)),
         ("Chip temperature", temperature),
         ("Temperature, 60s", trend.into()),
         ("Uptime", uptime(health.uptime_ms).into()),
@@ -281,9 +288,6 @@ fn draw_health(frame: &mut Frame, area: Rect, app: &App) {
             format!("{} ms", health.slowest_loop_ms).into(),
         ),
         ("CSI timing", timing),
-        ("CSI queue", queue(&health.csi, &first.csi)),
-        ("BLE queue", queue(&health.bluetooth, &first.bluetooth)),
-        ("Wi-Fi queue", queue(&health.wifi, &first.wifi)),
         (
             "USB serial",
             warn_if(
@@ -293,6 +297,11 @@ fn draw_health(frame: &mut Frame, area: Rect, app: &App) {
         ),
         ("Unreadable lines", app.unreadable_lines.to_string().into()),
     ];
+    let title = if area.height < HEALTH_HEIGHT {
+        "Firmware Health · make the window taller for more"
+    } else {
+        title
+    };
     draw_pairs(frame, area, title, pairs);
 }
 
@@ -1607,9 +1616,10 @@ mod tests {
                 }
             }
         }
-        for (_, health) in &mut app.health {
-            health.temperature = STUCK_TEMPERATURE;
-        }
+        assert!(render(&app, 120, 40).contains("Unreadable lines"));
+        let small = render(&app, 80, 24);
+        assert!(small.contains("Wi-Fi queue") && small.contains("window taller"));
+        app.has_temperature = false;
         assert!(render(&app, 190, 56).contains("no working sensor"));
     }
 
@@ -1617,6 +1627,7 @@ mod tests {
     fn waterfall_colors_follow_the_size_of_the_change() {
         assert_eq!(change_color(0, Some(1.0)), Color::Reset);
         assert_eq!(change_color(5, None), Color::Reset);
+        assert_eq!(change_color(5, Some(f32::NAN)), Color::Reset);
         assert_eq!(change_color(5, Some(0.01)), change_color(5, Some(-0.01)));
         assert_eq!(change_color(5, Some(9.0)), Color::Indexed(STRONGER[5]));
         assert_eq!(change_color(5, Some(-9.0)), Color::Indexed(WEAKER[5]));
