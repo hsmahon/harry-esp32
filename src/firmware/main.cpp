@@ -264,7 +264,7 @@ static const char* failure_name(wl_status_t status) {
   }
 }
 
-static void on_packet(void* buffer, wifi_promiscuous_pkt_type_t type) {
+static void IRAM_ATTR on_packet(void* buffer, wifi_promiscuous_pkt_type_t type) {
   const auto* packet = static_cast<wifi_promiscuous_pkt_t*>(buffer);
   const int8_t rssi = packet->rx_ctrl.rssi;
   portENTER_CRITICAL(&stats_mux);
@@ -330,7 +330,7 @@ static void time_csi() {
   portEXIT_CRITICAL(&stats_mux);
 }
 
-static void on_csi(void*, wifi_csi_info_t* info) {
+static void IRAM_ATTR on_csi(void*, wifi_csi_info_t* info) {
   if (info->len < CSI_LEN || memcmp(info->mac, router_mac, sizeof(router_mac)) != 0) return;
   time_csi();
   csi_frames++;
