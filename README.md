@@ -182,6 +182,9 @@ Many devices, including iPhones, hide their name for privacy. They also change t
 **Why won't a device connect?**
 It may be too far away or already connected to your phone. Move it closer, close its app and try again.
 
+**Why does my board keep restarting after an upload?**
+A few boards can't read their memory as fast as this software asks. Change `qio` to `dio` in `platformio.ini`, then run `pio run -t upload` again.
+
 **Can I use this as an alarm or safety device?**
 No. It's for learning and fun, and it can miss things.
 
